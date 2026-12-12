@@ -1,0 +1,7 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "travel_agent": "./src/travel_agent/graph/builder.py:make_studio_graph"
+  },
+  "env": ".env"
+}
