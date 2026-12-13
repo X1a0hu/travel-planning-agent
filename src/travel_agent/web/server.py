@@ -4,118 +4,214 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import logging
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator, Optional
-from uuid import uuid4
+from typing import Any, Optional
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from langchain_core.messages import HumanMessage, ToolMessage
-from langgraph.checkpoint.memory import MemorySaver
 from pydantic import BaseModel, Field
 
-from travel_agent.config import Settings, get_settings, reload_settings
+from travel_agent.config import Settings, get_settings, read_settings, publish_settings, validate_candidate
 from travel_agent.graph import build_travel_graph
 from travel_agent.tools import MCPManager, TravelRAG
 from travel_agent.tools.mcp_client import STATUS_LABELS
-from travel_agent.web.cards import merge_tool_card
+from travel_agent.web.runs import ChatStreamRequest, Registry, RequestError, RuntimeSaver
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
-class ChatStreamRequest(BaseModel):
-    message: str = Field(min_length=1, description="用户输入")
-    thread_id: str = Field(default_factory=lambda: str(uuid4()))
-    max_research_steps: Optional[int] = Field(default=None, ge=1, le=20)
-
-
 class ResetThreadRequest(BaseModel):
-    thread_id: str = Field(min_length=1)
+    thread_id: str = Field(min_length=1, pattern=r"\S")
 
 
-def _sse_frame(event: str, data: dict[str, Any]) -> str:
-    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+@dataclass
+class Generation:
+    settings: Settings
+    manager: MCPManager
+    rag: TravelRAG
+    graph: Any
+    version: int
+    users: int = 0
+
+
+def _kb_identity(settings):
+    return (settings.resolved_docs_dir, settings.resolved_chroma_dir,
+            settings.get_embedding_endpoint(), settings.embedding_check_ctx_length,
+            settings.rag_chunk_size, settings.rag_chunk_overlap,
+            settings.rag_search_k, settings.rag_batch_size)
+
+
+def _candidate_rag(old, settings):
+    if _kb_identity(old.settings) == _kb_identity(settings):
+        return old.rag
+    new = TravelRAG(settings=settings)
+    # TravelRAG 目前没有导出接口。只复制可证明兼容的上传索引和只读本地文档。
+    # 不向新端点重新发送用户文件，也不在发布前重写原向量库。
+    if not hasattr(old.rag, "_uploaded_files"):
+        raise ValueError("无法确认上传记录")
+    if old.rag._uploaded_files:
+        previous = old.settings
+        if previous.get_embedding_endpoint() != settings.get_embedding_endpoint():
+            raise ValueError("无法迁移至不同的向量模型")
+        if settings.has_embedding_model:
+            if previous.resolved_chroma_dir != settings.resolved_chroma_dir:
+                raise ValueError("无法迁移至不同的向量库")
+            if not set(old.rag.get_stats()["sources"]).issubset(new.get_stats()["sources"]):
+                raise ValueError("向量库内容不完整")
+        else:
+            new._uploaded_fallback_docs = list(old.rag._uploaded_fallback_docs)
+        new._uploaded_files = set(old.rag._uploaded_files)
+    return new
+
+
+async def _close(manager):
+    try:
+        await manager.aclose()
+    except Exception:
+        logger.warning("MCP 连接释放失败")
 
 
 class AppRuntime:
-    """进程级共享运行时，统一管理配置、MCP 连接池、知识库与 LangGraph 实例。"""
+    """每个执行只使用准入时取得的实例。上传和候选构建串行，读取和规划可继续。"""
 
-    def __init__(
-        self,
-        *,
-        settings: Optional[Settings] = None,
-        manager: Optional[MCPManager] = None,
-        rag: Optional[TravelRAG] = None,
-        saver: Optional[MemorySaver] = None,
-        graph: Any = None,
-        auto_build: bool = True,
-    ) -> None:
+    def __init__(self, *, settings=None, manager=None, rag=None, saver=None, graph=None,
+                 auto_build=True, event_stream=None, retry_source=None):
         self._injected_graph = graph
         self._auto_build = auto_build
-        self.settings = settings or get_settings()
-        self.manager = manager or MCPManager(settings=self.settings)
-        self.rag = rag or TravelRAG(settings=self.settings)
-        self.saver = saver or MemorySaver()
-        self.graph = graph
+        settings = settings or get_settings()
+        self.current = Generation(settings, manager or MCPManager(settings=settings),
+                                  rag or TravelRAG(settings=settings), graph, 1)
+        self.saver = saver if saver is not None else getattr(graph, "checkpointer", None) or RuntimeSaver()
         self._lock = asyncio.Lock()
         self._started = False
+        self._closing = set()
+        self.event_stream = event_stream
+        self.retry_source = retry_source
+        self.registry = Registry(self)
 
-    async def startup(self) -> None:
+    @property
+    def settings(self):
+        return self.current.settings
+
+    @property
+    def manager(self):
+        return self.current.manager
+
+    @property
+    def rag(self):
+        return self.current.rag
+
+    @property
+    def graph(self):
+        return self.current.graph
+
+    def acquire(self):
+        self.current.users += 1
+        return self.current
+
+    def release(self, gen):
+        gen.users -= 1
+        if not gen.users and gen is not self.current:
+            task = asyncio.create_task(_close(gen.manager))
+            self._closing.add(task)
+            task.add_done_callback(self._closing.discard)
+
+    def _build(self, gen):
+        if self._injected_graph is not None:
+            return self._injected_graph
+        if self._auto_build and gen.settings.has_chat_model:
+            return build_travel_graph(mcp_manager=gen.manager, rag=gen.rag,
+                                      checkpointer=self.saver, settings=gen.settings)
+        return None
+
+    async def startup(self):
         async with self._lock:
             if self._started:
                 return
-            await self.manager.initialize()
-            if self._injected_graph is not None:
-                self.graph = self._injected_graph
-            elif self._auto_build and self.settings.has_chat_model:
-                self.graph = build_travel_graph(
-                    mcp_manager=self.manager,
-                    rag=self.rag,
-                    checkpointer=self.saver,
-                    settings=self.settings,
-                )
-            else:
-                self.graph = None
-            self._started = True
+            try:
+                await self.manager.initialize()
+                self.current.graph = self._build(self.current)
+                self._started = True
+            except BaseException:
+                await _close(self.manager)
+                raise
 
-    async def shutdown(self) -> None:
+    async def shutdown(self):
         async with self._lock:
-            await self.manager.aclose()
+            await self.registry.shutdown()
+            await asyncio.gather(*self._closing)
+            await _close(self.manager)
             self._started = False
 
-    async def reload(self) -> dict[str, Any]:
-        """热重载 .env 与 servers_config.json，重连 MCP 并重建图实例。"""
+    async def upload(self, payload):
         async with self._lock:
-            await self.manager.aclose()
-            self.settings = reload_settings()
-            self.manager = MCPManager(settings=self.settings)
-            self.rag = TravelRAG(settings=self.settings)
-            self.saver = MemorySaver()
-            await self.manager.initialize()
-            if self._injected_graph is not None:
-                self.graph = self._injected_graph
-            elif self._auto_build and self.settings.has_chat_model:
-                self.graph = build_travel_graph(
-                    mcp_manager=self.manager,
-                    rag=self.rag,
-                    checkpointer=self.saver,
-                    settings=self.settings,
-                )
-            else:
-                self.graph = None
-            self._started = True
-            return self.get_status_payload()
+            rag = self.rag
+            work = asyncio.create_task(asyncio.to_thread(rag.ingest_uploaded_files, payload))
+            try:
+                result = await asyncio.shield(work)
+            except asyncio.CancelledError:
+                await work
+                raise
+            return {"ok": True, "result": result, "kb": await asyncio.to_thread(rag.get_stats)}
 
-    def get_status_payload(self) -> dict[str, Any]:
-        chat_ep = self.settings.get_chat_endpoint() if self.settings.has_chat_model else None
-        reasoning_ep = self.settings.get_reasoning_endpoint()
-        emb_ep = self.settings.get_embedding_endpoint()
-        statuses = list(self.manager.get_statuses().values())
+    async def reload(self):
+        async with self._lock:
+            old = self.current
+            manager = None
+            try:
+                settings = await asyncio.to_thread(read_settings)
+                await asyncio.to_thread(validate_candidate, settings)
+                if old.settings.has_chat_model and not settings.has_chat_model:
+                    raise ValueError("模型配置缺失")
+                manager = MCPManager(settings=settings)
+                await manager.initialize()
+                rag = await asyncio.to_thread(_candidate_rag, old, settings)
+                new = Generation(settings, manager, rag, None, old.version + 1)
+                new.graph = await asyncio.to_thread(self._build, new)
+                if old.graph is not None and new.graph is None:
+                    raise ValueError("图初始化失败")
+                kb = await asyncio.to_thread(rag.get_stats)
+                statuses = manager.get_statuses()
+                for name, before in old.manager.get_statuses().items():
+                    if before.status != "connected":
+                        continue
+                    after = statuses.get(name)
+                    if after and after.status == "disabled":
+                        continue
+                    if (not after or after.status != "connected"
+                            or not set(before.tools).issubset(after.tools)):
+                        raise ValueError("原连接已退化")
+                payload = self._status(new, kb)
+            except BaseException as exc:
+                if manager is not None and manager is not old.manager:
+                    await _close(manager)
+                if not isinstance(exc, Exception):
+                    raise
+                raise RequestError(503, "RELOAD_FAILED", "配置重载失败，已保留原运行实例。") from exc
+
+            # 无 await 的发布区间，执行登记和检查点始终归进程持有。
+            publish_settings(settings)
+            self.current = new
+            self._started = True
+            if old.users == 0:
+                await _close(old.manager)
+            return payload
+
+    def get_status_payload(self):
+        gen = self.current
+        return self._status(gen, gen.rag.get_stats())
+
+    @staticmethod
+    def _status(gen, kb):
+        chat_ep = gen.settings.get_chat_endpoint() if gen.settings.has_chat_model else None
+        reasoning_ep = gen.settings.get_reasoning_endpoint()
+        emb_ep = gen.settings.get_embedding_endpoint()
+        statuses = list(gen.manager.get_statuses().values())
 
         mcp_list = [
             {
@@ -125,7 +221,7 @@ class AppRuntime:
                 "status_label": STATUS_LABELS.get(s.status, s.status),
                 "tools_count": len(s.tools),
                 "sample_tools": s.tools[:6],
-                "error": s.error,
+                "error": STATUS_LABELS.get(s.status) if s.error else None,
             }
             for s in statuses
         ]
@@ -133,7 +229,7 @@ class AppRuntime:
         total_tools = sum(len(s.tools) for s in statuses if s.status == "connected")
 
         return {
-            "ready": self.graph is not None,
+            "ready": gen.graph is not None,
             "model": {
                 "configured": chat_ep is not None,
                 "chat_model": chat_ep.model if chat_ep else None,
@@ -148,9 +244,10 @@ class AppRuntime:
                 "total_tools": total_tools,
                 "servers": mcp_list,
             },
-            "kb": self.rag.get_stats(),
+            "kb": kb,
+            "runtime_version": gen.version,
             "defaults": {
-                "max_research_steps": self.settings.default_max_research_steps,
+                "max_research_steps": gen.settings.default_max_research_steps,
             },
         }
 
@@ -173,6 +270,10 @@ def create_app(runtime: Optional[AppRuntime] = None) -> FastAPI:
     )
     app.state.runtime = rt
 
+    @app.exception_handler(RequestError)
+    async def request_error(_request, exc):
+        return JSONResponse(exc.body, status_code=exc.status)
+
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -182,7 +283,12 @@ def create_app(runtime: Optional[AppRuntime] = None) -> FastAPI:
 
     @app.get("/api/status")
     async def api_status() -> dict[str, Any]:
-        return rt.get_status_payload()
+        gen = rt.acquire()
+        try:
+            kb = await asyncio.to_thread(gen.rag.get_stats)
+            return rt._status(gen, kb)
+        finally:
+            rt.release(gen)
 
     @app.post("/api/reload")
     async def api_reload() -> dict[str, Any]:
@@ -190,7 +296,7 @@ def create_app(runtime: Optional[AppRuntime] = None) -> FastAPI:
 
     @app.post("/api/threads/reset")
     async def api_reset_thread(body: ResetThreadRequest) -> dict[str, Any]:
-        await rt.saver.adelete_thread(body.thread_id)
+        await rt.registry.reset(body.thread_id.strip())
         return {"ok": True, "thread_id": body.thread_id}
 
     @app.post("/api/kb/upload")
@@ -202,150 +308,15 @@ def create_app(runtime: Optional[AppRuntime] = None) -> FastAPI:
             content = await item.read()
             payload.append((item.filename or "untitled.txt", content))
         try:
-            result = await asyncio.to_thread(rt.rag.ingest_uploaded_files, payload)
+            return await rt.upload(payload)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"攻略导入失败：{exc}") from exc
-        return {"ok": True, "result": result, "kb": rt.rag.get_stats()}
+            raise HTTPException(status_code=400, detail="攻略导入失败，请检查文件格式和知识库配置。") from exc
 
     @app.post("/api/chat/stream")
     async def api_chat_stream(body: ChatStreamRequest) -> StreamingResponse:
-        if rt.graph is None:
-            raise HTTPException(
-                status_code=503,
-                detail="模型尚未配置：请在项目根目录 .env 中填写 OPENAI_API_KEY（或第三方 OPENAI_BASE_URL），然后点击侧边抽屉的「重载配置」。",
-            )
-
-        steps = body.max_research_steps or rt.settings.default_max_research_steps
-        query = body.message.strip()
-        if not query:
-            raise HTTPException(status_code=400, detail="输入内容不能为空。")
-
-        async def event_generator() -> AsyncIterator[str]:
-            yield _sse_frame("stage", {"stage": "planner", "label": "正在理解出行需求与约束…"})
-
-            merged: dict[str, Any] = {
-                "query_mode": "full",
-                "scenario_type": "simple",
-                "missing_fields": [],
-                "trip_request": {},
-                "r1_strategy": None,
-                "r1_warning": None,
-                "research_steps": 0,
-                "tool_trace": [],
-                "final_answer": "",
-            }
-            seen_trace_count = 0
-            seen_tool_msg_count = 0
-            live_cards: dict[str, Any] = {}
-
-            try:
-                config = {
-                    "configurable": {"thread_id": body.thread_id},
-                    "recursion_limit": max(50, steps * 2 + 15),
-                }
-                inputs = {
-                    "messages": [HumanMessage(query)],
-                    "max_research_steps": steps,
-                }
-                async for chunk in rt.graph.astream(inputs, config=config, stream_mode="updates"):
-                    for node_name, update in chunk.items():
-                        if not isinstance(update, dict):
-                            continue
-                        for key in merged:
-                            if key in update:
-                                merged[key] = update[key]
-
-                        if node_name == "planner":
-                            mode = merged["query_mode"]
-                            scenario = merged["scenario_type"]
-                            yield _sse_frame(
-                                "planner",
-                                {
-                                    "query_mode": mode,
-                                    "scenario_type": scenario,
-                                    "trip_request": merged["trip_request"],
-                                    "missing_fields": merged["missing_fields"],
-                                },
-                            )
-                            if mode == "clarify":
-                                yield _sse_frame("stage", {"stage": "clarify", "label": "信息尚不完整，正在整理追问…"})
-                            elif mode == "full" and scenario != "simple":
-                                yield _sse_frame("stage", {"stage": "r1_strategy", "label": "正在规划多段路线与预算策略…"})
-                            else:
-                                yield _sse_frame("stage", {"stage": "research", "label": "正在调度实时旅行服务…"})
-
-                        elif node_name == "r1_strategy":
-                            yield _sse_frame(
-                                "strategy",
-                                {
-                                    "r1_strategy": merged["r1_strategy"],
-                                    "r1_warning": merged["r1_warning"],
-                                },
-                            )
-                            yield _sse_frame("stage", {"stage": "research", "label": "正在按策略并发查询实时数据…"})
-
-                        elif node_name == "research_agent":
-                            research_msgs = update.get("research_messages") or []
-                            last_msg = research_msgs[-1] if research_msgs else None
-                            tool_calls = getattr(last_msg, "tool_calls", None) or []
-                            if tool_calls and merged["research_steps"] < steps:
-                                yield _sse_frame(
-                                    "tool_start",
-                                    {
-                                        "step": merged["research_steps"],
-                                        "tools": [
-                                            {"name": tc.get("name", ""), "args": tc.get("args", {})}
-                                            for tc in tool_calls
-                                        ],
-                                    },
-                                )
-                            else:
-                                yield _sse_frame("stage", {"stage": "synthesizer", "label": "已收集完成，正在整理行程方案…"})
-
-                        elif node_name == "execute_tools":
-                            all_traces = merged["tool_trace"] or []
-                            new_traces = all_traces[seen_trace_count:]
-                            seen_trace_count = len(all_traces)
-                            if new_traces:
-                                yield _sse_frame("tool_result", {"traces": new_traces})
-
-                            tool_msgs = [
-                                m
-                                for m in (update.get("research_messages") or [])
-                                if isinstance(m, ToolMessage)
-                            ]
-                            new_tool_msgs = tool_msgs[seen_tool_msg_count:]
-                            seen_tool_msg_count = len(tool_msgs)
-                            card_delta: dict[str, Any] = {}
-                            for tm in new_tool_msgs:
-                                raw_text = tm.content if isinstance(tm.content, str) else json.dumps(tm.content, ensure_ascii=False)
-                                card_delta.update(merge_tool_card(live_cards, tm.name or "", raw_text))
-                            if card_delta:
-                                yield _sse_frame("cards", {"cards": live_cards})
-
-                            yield _sse_frame("stage", {"stage": "research", "label": "正在核对数据完整性…"})
-
-                yield _sse_frame(
-                    "done",
-                    {
-                        "thread_id": body.thread_id,
-                        "final_answer": merged["final_answer"],
-                        "query_mode": merged["query_mode"],
-                        "scenario_type": merged["scenario_type"],
-                        "trip_request": merged["trip_request"],
-                        "research_steps": merged["research_steps"],
-                        "r1_strategy": merged["r1_strategy"],
-                        "r1_warning": merged["r1_warning"],
-                        "tool_trace": merged["tool_trace"],
-                        "cards": live_cards,
-                    },
-                )
-            except Exception as exc:
-                logger.exception("SSE 行程规划失败")
-                yield _sse_frame("error", {"error": str(exc)})
-
+        subscription = await rt.registry.open(body)
         return StreamingResponse(
-            event_generator(),
+            subscription,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",

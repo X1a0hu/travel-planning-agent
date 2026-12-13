@@ -79,6 +79,8 @@ def test_reference_date_matches_day_type_within_window(target, window, reference
     ("2026-12-31", '{"ok":false}', "300 公里", True),
     ("2026-12-31", '{"ok":false}', RuntimeError("自驾查询失败"), False),
     ("2026-12-25", "G1 二等座 100 元", None, True),
+    ("2026-12-25", "G1 二等座 100 元", '{"paths":[{"distance":"bad"}]}', True),
+    ("2026-12-25", '{"ok":false}', '{"route":{"paths":[{"distance":1,"duration":"bad"}]}}', False),
     ("2026-12-25", "Cannot read properties of undefined (reading 'result')", None, False),
     ("2026-12-25", '{"ok":false,"error":"Cannot read properties of undefined"}', None, False),
     ("2026-12-25", RuntimeError("Cannot read properties of undefined"), "300 公里", True),
@@ -142,6 +144,10 @@ async def test_train_query_through_tool(monkeypatch, target, tickets, driving, e
             assert result["train"] == tickets
     assert ticket_queries == [{"fromStation": "SHH", "toStation": "NJH", "date": ticket_date}]
     assert ("driving" in result) == driving_started.is_set() == (driving is not None)
+    if isinstance(driving, str) and '"paths"' in driving:
+        failure = json.loads(result["driving"])
+        assert failure["code"] == "INVALID_RESPONSE" and failure["retryable"] is False
+        assert "paths" not in failure and "route" not in failure
 
 
 def test_presale_notice_alone_does_not_claim_transport_data():

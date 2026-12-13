@@ -139,3 +139,27 @@ async def test_reasoning_planner_skips_cleanly_when_unset():
     strategy, warning = await planner.plan("去青岛和大连", {"destinations": ["青岛", "大连"]})
     assert strategy is None
     assert warning is not None and "REASONING_MODEL" in warning
+
+
+def test_candidate_read_isolated_and_status_redacted(monkeypatch):
+    from travel_agent import config
+
+    old = config.get_settings()
+    monkeypatch.setattr(config, "_current_settings", old)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://demo:private@relay.example.com:9090/v1?key=private")
+    new = config.read_settings()
+    assert config.get_settings() is old
+    assert new.get_chat_endpoint().provider_label == "relay.example.com:9090"
+    config.publish_settings(new)
+    assert config.get_settings() is new
+
+
+@pytest.mark.parametrize("update", [
+    {"default_max_research_steps": 0}, {"mcp_tool_timeout": float("inf")},
+    {"rag_chunk_overlap": 500}, {"openai_base_url": "bad address"},
+])
+def test_invalid_candidate_settings(update):
+    from travel_agent.config import validate_candidate
+
+    with pytest.raises(ValueError):
+        validate_candidate(Settings(_env_file=None, **update))

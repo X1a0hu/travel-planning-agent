@@ -2,11 +2,8 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>山海途研 · 智能旅行规划工作台</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&family=Noto+Serif+SC:wght@600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -17,8 +14,8 @@
         <button class="brand-btn" id="brandHomeBtn" type="button" title="返回探索首页">
           <span class="brand-emblem" aria-hidden="true">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="12" cy="12" r="9.5" />
-              <polygon points="15.8 8.2 13.7 13.7 8.2 15.8 10.3 10.3 15.8 8.2" />
+              <path d="M2 15 9 4l4 7 3-5 6 9M4 18q4-2 8 0t8 0M8 21h8"/>
+              <circle cx="19" cy="3" r="1.6" fill="#ffcca0" stroke="none"/>
             </svg>
           </span>
           <span class="brand-copy">
@@ -33,7 +30,7 @@
         </nav>
 
         <div class="topbar-right">
-          <button class="status-chip" id="statusChipBtn" type="button" aria-label="查看模型与实时服务状态">
+          <button class="status-chip" id="statusChipBtn" aria-controls="settingsDrawer" aria-expanded="false" type="button" aria-label="查看模型与实时服务状态">
             <span class="dot dot-muted" id="topStatusDot" aria-hidden="true"></span>
             <span id="topStatusText">连接中…</span>
           </button>
@@ -42,48 +39,68 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 5v14M5 12h14" />
             </svg>
-            <span>新行程</span>
+            <span>新建行程</span>
           </button>
 
-          <button class="icon-btn" id="openDrawerBtn" type="button" aria-label="打开工作台设置抽屉" title="配置与实时服务">
+          <button class="icon-btn" id="openDrawerBtn" type="button" aria-label="会话与设置" title="会话与设置" aria-controls="settingsDrawer" aria-expanded="false">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <line x1="21" x2="14" y1="6" y2="6" /><line x1="10" x2="3" y1="6" y2="6" />
               <line x1="21" x2="12" y1="12" y2="12" /><line x1="8" x2="3" y1="12" y2="12" />
               <line x1="21" x2="16" y1="18" y2="18" /><line x1="12" x2="3" y1="18" y2="18" />
               <circle cx="12" cy="6" r="2" /><circle cx="10" cy="12" r="2" /><circle cx="14" cy="18" r="2" />
             </svg>
+            <span>会话与设置</span>
           </button>
         </div>
       </div>
     </header>
 
-    <!-- View A: 温暖编辑感探索首页 + Airbnb 式胶囊条件栏 -->
     <main class="landing-view" id="landingView" role="main">
-      <div class="landing-bg-contours" id="landingContours"></div>
+      <div class="landing-bg-contours" id="landingContours" aria-hidden="true"></div>
 
       <div class="landing-container">
         <div class="setup-banner hidden" id="setupBanner" role="status">
           <div>
-            <strong>尚未配置模型密钥</strong>
-            <p>请将 <code>.env.example</code> 复制为 <code>.env</code> 填写 <code>OPENAI_API_KEY</code>（或第三方 <code>OPENAI_BASE_URL</code>），再打开右上角抽屉点击「重载配置」。</p>
+            <strong>模型尚未配置</strong>，可先填写行程。配置完成后，在设置中重载即可开始规划。
           </div>
-          <button class="nav-btn" id="setupOpenDrawerBtn" type="button">打开设置</button>
+          <button class="nav-btn" id="setupOpenDrawerBtn" type="button" aria-controls="settingsDrawer" aria-expanded="false">打开设置</button>
         </div>
 
         <section class="hero-header">
-          <div class="hero-eyebrow">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z" />
-            </svg>
-            <span>LangGraph 实时编排 · 12306 × 高德 × 黄历 × 本地攻略</span>
+          <div class="hero-copy">
+            <div class="hero-eyebrow">旅行计划 <span lang="en">TRIP PLANNER</span></div>
+            <h1 class="hero-title">下一站，想去哪儿？</h1>
+            <p class="hero-desc">说说你的想法，和旅行顾问一起安排路线、日程与预算。</p>
           </div>
-          <h1 class="hero-title">每一段出发，都值得一份真实可执行的旅途志</h1>
-          <p class="hero-desc">输入出发地与目的地，或直接用自然语言说出你的想法。所有高铁时刻、天气、住宿与宜忌均源自实时服务查询，绝不凭空编造。</p>
+          <div id="heroLandscape" aria-hidden="true"></div>
         </section>
 
-        <!-- 结构化胶囊条件栏 + 偏好标签 + 自然语言输入 -->
+        <!-- 旅行条件与自由输入 -->
         <form class="planner-card" id="landingPlannerForm">
-          <div class="trip-pill-bar">
+          <div class="freeform-row">
+            <label for="freeformInput" class="input-title">旅行需求</label>
+            <textarea
+              id="freeformInput"
+              class="freeform-input"
+              rows="3"
+              placeholder="例如，上海出发，杭州三日游，预算 1500 元，想去龙井村喝茶…"
+            ></textarea>
+            <div class="conditions-row">
+              <button type="button" class="nav-btn conditions-toggle" id="conditionsToggle"
+                aria-controls="tripConditions prefChipsRow" aria-expanded="false" aria-describedby="conditionSummary">
+                展开旅行条件
+              </button>
+              <span class="condition-summary" id="conditionSummary"></span>
+            </div>
+          </div>
+          <div class="upload-row">
+            <button type="button" class="nav-btn" id="landingUploadBtn" aria-describedby="landingUploadStatus">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="m20 11-8 8a6 6 0 0 1-8.5-8.5l8-8a4 4 0 0 1 5.6 5.7l-8 8a2 2 0 0 1-2.8-2.8l7-7"/>
+              </svg>上传攻略</button>
+            <span id="landingUploadStatus" role="status">支持 TXT、MD、PDF、CSV</span>
+          </div>
+          <div class="trip-pill-bar" id="tripConditions" hidden>
             <label class="pill-field">
               <span class="pill-label">出发地</span>
               <input class="pill-input" id="fieldOrigin" type="text" placeholder="例如 上海" autocomplete="off" />
@@ -96,8 +113,8 @@
             </button>
 
             <label class="pill-field">
-              <span class="pill-label">目的地（多城用逗号分隔）</span>
-              <input class="pill-input" id="fieldDest" type="text" placeholder="南京 或 青岛, 大连" autocomplete="off" />
+              <span class="pill-label">目的地</span>
+              <input class="pill-input" id="fieldDest" type="text" placeholder="逗号分隔" autocomplete="off" />
             </label>
 
             <label class="pill-field">
@@ -107,39 +124,25 @@
 
             <label class="pill-field">
               <span class="pill-label">天数</span>
-              <input class="pill-input" id="fieldDays" type="number" min="1" max="30" placeholder="2 天" />
+              <input class="pill-input" id="fieldDays" type="number" min="1" max="30" placeholder="几天" />
             </label>
 
             <label class="pill-field">
               <span class="pill-label">预算（元）</span>
-              <input class="pill-input" id="fieldBudget" type="number" min="100" step="100" placeholder="1500" />
+              <input class="pill-input" id="fieldBudget" type="number" min="1" step="any" placeholder="1500" />
             </label>
+          </div>
 
+          <div class="planner-secondary">
+            <div class="pref-chips-row" id="prefChipsRow" role="group" aria-label="旅行偏好" hidden>
+              <span class="pref-heading">旅行偏好</span>
+            </div>
             <button class="launch-btn" id="landingSubmitBtn" type="submit">
-              <span>生成旅途志</span>
+              <span>开始规划</span>
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M5 12h14" /><path d="m12 5 7 7-7 7" />
               </svg>
             </button>
-          </div>
-
-          <div class="planner-secondary">
-            <div class="pref-chips-row" id="prefChipsRow">
-              <span class="pref-heading">旅行偏好</span>
-            </div>
-
-            <div class="freeform-row">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#6C7A76" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-              </svg>
-              <label class="sr-only" for="freeformInput">补充或直接用自然语言描述旅行需求</label>
-              <textarea
-                id="freeformInput"
-                class="freeform-input"
-                rows="1"
-                placeholder="也可以直接输入完整需求，例如：杭州有什么好玩的？ 或 下周带老人从上海去青岛和大连玩 5 天…"
-              ></textarea>
-            </div>
           </div>
         </form>
 
@@ -147,23 +150,22 @@
         <section aria-label="灵感行程推荐">
           <div class="gallery-header">
             <h2 class="gallery-title">精选出发灵感</h2>
-            <span class="gallery-sub">点击任一路线卡片，立刻进入双栏画板开始实时调研</span>
+            <span class="gallery-sub">选一条路线，调整条件后再开始规划</span>
           </div>
           <div class="gallery-grid" id="inspirationGrid"></div>
         </section>
       </div>
     </main>
 
-    <!-- View B: 双栏交互式旅行工作台（左对话顾问 + 右可视化行程画板） -->
-    <section class="studio-view hidden" id="studioView" data-mobile-pane="board" aria-label="双栏行程规划工作台">
+    <section class="studio-view hidden" id="studioView" data-mobile-pane="chat" data-details-open="false" data-state="empty" data-run-state="idle" aria-label="行程规划工作台">
       <!-- 移动端双栏切换 -->
       <div class="mobile-pane-bar">
-        <button class="mobile-pane-btn" id="mobileShowChatBtn" type="button">对话顾问</button>
-        <button class="mobile-pane-btn is-active" id="mobileShowBoardBtn" type="button">行程画板</button>
+        <button class="mobile-pane-btn is-active" id="mobileShowChatBtn" aria-controls="chatPane" aria-pressed="true" type="button">对话顾问</button>
+        <button class="mobile-pane-btn" id="mobileShowBoardBtn" aria-controls="boardPane" aria-pressed="false" type="button">行程画板</button>
       </div>
 
-      <!-- 左栏：旅行顾问对话与快捷微调 -->
-      <aside class="chat-pane" aria-label="对话顾问">
+      <!-- 左栏：旅行顾问与快捷微调 -->
+      <aside class="chat-pane" id="chatPane" aria-label="对话顾问">
         <div class="chat-pane-head">
           <span class="chat-pane-title">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -171,20 +173,25 @@
             </svg>
             旅行顾问对话
           </span>
-          <span class="pill" id="chatModelBadge">就绪</span>
+          <button type="button" class="nav-btn" id="sessionsBtn" aria-expanded="false" aria-controls="settingsDrawer">历史会话</button>
         </div>
 
-        <div class="chat-scroll" id="chatMessages" aria-live="polite"></div>
+        <div class="chat-scroll" id="chatMessages" role="log" tabindex="0" aria-label="会话记录"></div>
 
         <div class="chat-footer">
-          <div class="refine-chips" id="refineChips"></div>
+          <div class="run-feedback" id="chatFeedback">
+            <div role="status"></div><div role="alert"></div>
+            <button type="button" class="nav-btn hidden" data-resume>恢复连接</button>
+            <button type="button" class="nav-btn hidden" data-settings aria-controls="settingsDrawer" aria-expanded="false">打开设置</button>
+          </div>
+          <div class="refine-chips" id="refineChips" role="group" aria-label="快捷调整"></div>
           <form class="followup-form" id="followupForm">
             <label class="sr-only" for="followupInput">继续追问或微调当前行程</label>
             <textarea
               id="followupInput"
               class="followup-input"
               rows="1"
-              placeholder="继续追问或微调行程，例如：把预算降到 1000 元…"
+              placeholder="想怎么调整行程？"
             ></textarea>
             <button class="send-circle-btn" id="followupSendBtn" type="submit" aria-label="发送追问" disabled>
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -195,15 +202,42 @@
         </div>
       </aside>
 
-      <!-- 右栏：杂志级可视化行程画板 -->
-      <section class="board-pane" aria-label="可视化行程画板">
-        <div class="board-scroll" id="boardScroll">
+      <section class="board-pane" id="boardPane" aria-label="逐日行程">
+        <div class="chat-pane-head board-head">
+          <strong>逐日行程</strong>
+          <button class="nav-btn" id="detailsBtn" type="button" aria-controls="detailPane" aria-expanded="false" title="查看预算、来源与调研日志">预算与来源</button>
+          <button class="nav-btn" type="button" data-board-action="print">打印</button>
+        </div>
+        <div class="board-scroll" id="boardScroll" tabindex="0" aria-label="行程内容">
           <div id="boardContent"></div>
         </div>
+        <div class="run-feedback" id="boardFeedback">
+          <div role="status"></div><div role="alert"></div>
+          <button type="button" class="nav-btn hidden" data-resume>恢复连接</button>
+          <button type="button" class="nav-btn hidden" data-settings aria-controls="settingsDrawer" aria-expanded="false">打开设置</button>
+        </div>
       </section>
+
+      <aside class="detail-pane board-pane hidden" id="detailPane" aria-labelledby="detailTitle" inert>
+        <div class="drawer-header">
+          <h2 class="drawer-title" id="detailTitle">预算与来源</h2>
+          <button class="nav-btn" type="button" id="closeDetailsBtn">关闭</button>
+        </div>
+        <div class="drawer-body detail-scroll" id="detailScroll" tabindex="0" aria-label="行程详情">
+          <div id="detailContent"></div>
+          <details id="trace">
+            <summary aria-expanded="false">调研日志</summary>
+            <div id="traceLog"></div>
+          </details>
+        </div>
+        <div class="run-feedback" id="detailFeedback">
+          <div role="status"></div><div role="alert"></div>
+          <button type="button" class="nav-btn hidden" data-resume>恢复连接</button>
+          <button type="button" class="nav-btn hidden" data-settings aria-controls="settingsDrawer" aria-expanded="false">打开设置</button>
+        </div>
+      </aside>
     </section>
 
-    <!-- 右侧滑出设置与实时服务抽屉 -->
     <div class="drawer-backdrop hidden" id="drawerBackdrop" aria-hidden="true"></div>
     <aside
       class="drawer"
@@ -211,10 +245,10 @@
       role="dialog"
       aria-modal="true"
       aria-labelledby="drawerTitle"
-      aria-hidden="true"
+      aria-hidden="true" inert
     >
       <div class="drawer-header">
-        <h2 class="drawer-title" id="drawerTitle">工作台配置与实时服务</h2>
+        <h2 class="drawer-title" id="drawerTitle">会话与设置</h2>
         <button class="icon-btn" id="closeDrawerBtn" type="button" aria-label="关闭抽屉">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M18 6 6 18M6 6l12 12" />
@@ -223,12 +257,14 @@
       </div>
 
       <div class="drawer-body">
+        <div id="drawerFeedback" role="status"></div>
         <section class="drawer-section">
           <div class="drawer-section-head">
-            <span class="drawer-label">我的行程会话</span>
+            <span class="drawer-label">历史行程</span>
             <button class="drawer-action-btn" id="drawerNewTripBtn" type="button">新建行程</button>
           </div>
           <div class="thread-list" id="threadList"></div>
+          <button type="button" class="drawer-action-btn" id="resetThreadBtn">重置当前会话</button>
         </section>
 
         <section class="drawer-section">
@@ -236,6 +272,7 @@
             <span class="drawer-label">模型配置</span>
             <button class="drawer-action-btn" id="reloadConfigBtn" type="button">重载配置与 MCP</button>
           </div>
+          <p>在服务器的 .env 中填写 OPENAI_API_KEY，按需设置 OPENAI_BASE_URL，再重载配置。</p>
           <div class="kv-box" id="modelKvBox"></div>
         </section>
 
@@ -261,22 +298,23 @@
             <span class="pill" id="kbModePill">本地文本</span>
           </div>
           <div class="almanac-tags" id="kbSourceList"></div>
-          <label class="upload-zone" id="uploadZone">
-            <input type="file" id="kbFileInput" accept=".txt,.md,.pdf,.csv" multiple hidden />
+          <button type="button" class="upload-zone" id="uploadZone">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
               <polyline points="17 8 12 3 7 8" />
               <line x1="12" x2="12" y1="3" y2="15" />
             </svg>
             <span id="uploadLabel">点击或拖拽上传攻略（TXT / MD / PDF / CSV）</span>
-          </label>
+          </button>
+          <div id="uploadFeedback" role="status"></div>
         </section>
       </div>
     </aside>
 
-    <div class="toast-region" id="toastRegion" aria-live="polite"></div>
+    <div class="toast-region" id="toastRegion" role="status"></div>
   </div>
 
+  <input type="file" id="kbFileInput" accept=".txt,.md,.pdf,.csv" multiple hidden />
   <script type="module" src="/static/app.js"></script>
 </body>
 </html>

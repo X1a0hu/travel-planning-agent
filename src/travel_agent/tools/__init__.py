@@ -6,7 +6,12 @@ from travel_agent.tools.r1 import DeepSeekR1Planner, R1Strategy, ReasoningPlanne
 from travel_agent.tools.rag import TravelRAG
 from travel_agent.tools.travel_tools import build_travel_tools
 
+from travel_agent.tools.sources import SourceRetryContext, SourceRun, aggregate_sources
+
 __all__ = [
+    "SourceRun",
+    "SourceRetryContext",
+    "aggregate_sources",
     "CITY_TO_AIRPORT_CODE",
     "DeepSeekR1Planner",
     "MCPManager",

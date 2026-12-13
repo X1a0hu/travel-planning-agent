@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+from dataclasses import dataclass
 from typing import Any, Optional
 
 _TRAIN_LINE_RE = re.compile(
@@ -25,7 +27,7 @@ def _try_json(raw: Any) -> Any:
         return None
     try:
         return json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -56,7 +58,7 @@ def parse_almanac_card(raw_content: str) -> Optional[dict[str, Any]]:
     }
 
 
-def parse_weather_card(raw_content: str) -> Optional[dict[str, Any]]:
+def parse_weather_card(raw_content: str | dict) -> Optional[dict[str, Any]]:
     """解析高德 maps_weather 返回的城市天气预报。"""
     data = _try_json(raw_content)
     if not isinstance(data, dict) or data.get("ok") is False:
@@ -161,21 +163,35 @@ def parse_driving_summary(raw_driving: Any) -> Optional[dict[str, Any]]:
     data = _try_json(raw_driving)
     if not isinstance(data, dict) or data.get("ok") is False:
         return None
-    paths = data.get("paths") or (data.get("route") or {}).get("paths")
-    if isinstance(paths, list) and paths and isinstance(paths[0], dict):
-        p = paths[0]
-        dist_m = float(p.get("distance") or 0)
-        dur_s = float(p.get("duration") or 0)
-        tolls = str(p.get("tolls", "") or "")
-        return {
-            "distance_km": round(dist_m / 1000, 1) if dist_m else None,
-            "duration_min": round(dur_s / 60) if dur_s else None,
-            "tolls": tolls,
-        }
-    return None
+    route = data.get("route")
+    paths = data.get("paths") or (route.get("paths") if isinstance(route, dict) else None)
+    if "paths" not in data and "route" not in data and "distance_km" in data:
+        path = data
+        values = (path["distance_km"], path.get("duration_min", 0))
+        distance_unit, duration_unit = 1, 1
+    elif isinstance(paths, list) and paths and isinstance(paths[0], dict):
+        path = paths[0]
+        values = (path.get("distance", 0), path.get("duration", 0))
+        distance_unit, duration_unit = 1000, 60
+    else:
+        return None
+    # 自驾是组合卡片的可选项，解析失败不能丢掉同一条消息中的车次。
+    if any(isinstance(value, bool) for value in values):
+        return None
+    try:
+        distance, duration = map(float, values)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not all(math.isfinite(v) and v >= 0 for v in (distance, duration)) or not (distance or duration):
+        return None
+    return {
+        "distance_km": round(distance / distance_unit, 1) if distance else None,
+        "duration_min": round(duration / duration_unit) if duration else None,
+        "tolls": str(path.get("tolls") or ""),
+    }
 
 
-def parse_train_card(raw_content: str) -> Optional[dict[str, Any]]:
+def parse_train_card(raw_content: str | dict) -> Optional[dict[str, Any]]:
     """解析 train_query 返回的实时车次、预售参考车次与自驾信息。"""
     data = _try_json(raw_content)
     if not isinstance(data, dict):
@@ -197,6 +213,105 @@ def parse_train_card(raw_content: str) -> Optional[dict[str, Any]]:
         "trains": trains,
         "driving": driving,
     }
+
+
+@dataclass(frozen=True)
+class TransportLink:
+    """原组合查询和卡片的对应关系。两项均失败时，首次成功后才有卡片。"""
+    rail_id: str
+    driving_id: str | None
+    index: int | None
+
+
+def _route(item):
+    target = item["target"]
+    return f'{target["origin"]} -> {target["destination"]}'
+
+
+def link_transport(links: list[TransportLink], raw, items, index: int | None):
+    """自驾证据不带日期，须在原工具消息中确认哪些铁路查询包含自驾。"""
+    data = _try_json(raw)
+    if not isinstance(data, dict):
+        return
+    matches = [item for item in items if item["category"] == "transport" and _route(item) == data.get("route")]
+    rail = next((item for item in matches if item["source"] == "12306"
+                 and item["target_date"] == data.get("date")), None)
+    if rail is None:
+        return
+    driving_id = None
+    if "driving" in data:
+        driving_id = next((item["evidence_id"] for item in matches if item["source"] == "gaode"
+                           and item["target"] == rail["target"] and item["target_date"] is None), None)
+    links.append(TransportLink(rail["evidence_id"], driving_id, index))
+
+
+def _refresh_transport(cards, items, fresh, links: list[TransportLink]):
+    eid = fresh["evidence_id"]
+    if not links:
+        # 注入流可直接提供旧卡片，未经过 merge_card。无日期的自驾只关联唯一匹配的卡片。
+        transport = cards.get("transport")
+        if not isinstance(transport, list):
+            return
+        matches = [(i, card) for i, card in enumerate(transport)
+                   if isinstance(card, dict) and card.get("route") == _route(fresh)
+                   and (not fresh["target_date"] or fresh["target_date"] == card.get("date"))]
+        if len(matches) != 1:
+            return
+        index, card = matches[0]
+        links = []
+        link_transport(links, card, items, index)
+    by_id = {item["evidence_id"]: item for item in items}
+    for pos, link in enumerate(links):
+        if eid not in (link.rail_id, link.driving_id):
+            continue
+        rail = by_id[link.rail_id]
+        drive = by_id.get(link.driving_id)
+        raw = {"route": _route(rail), "date": rail["target_date"], "driving": drive and drive["data"]}
+        data = rail["data"] or {}
+        if not isinstance(data, dict):
+            data = {"text": data}
+        if rail["kind"] == "reference":
+            raw.update(reference_train=data.get("text", data.get("reference_train")),
+                       reference_date=rail["valid_date"] or "",
+                       presale_notice=data.get("presale_notice") or "参考车次，不代表目标日余票。")
+        else:
+            raw["train"] = data.get("text", data.get("train"))
+        parsed = parse_train_card(raw)
+        if not parsed:
+            continue
+        transport = cards.setdefault("transport", [])
+        if link.index is None:
+            links[pos] = TransportLink(link.rail_id, link.driving_id, len(transport))
+            transport.append(parsed)
+        elif eid == link.driving_id:
+            transport[link.index]["driving"] = parsed["driving"]
+        else:
+            parsed.pop("driving")
+            transport[link.index].update(parsed)
+
+
+def refresh_retry_card(cards, items, fresh, links):
+    """仅投影本次成功的来源，保留其他工具的卡片和排列顺序。"""
+    key = fresh["source"], fresh["category"]
+    if key in {("12306", "transport"), ("gaode", "transport")}:
+        _refresh_transport(cards, items, fresh, links)
+        return
+    data = fresh["data"]
+    if not isinstance(data, dict):
+        return
+    if key == ("gaode", "weather"):
+        # 原来整座城市查询超时，单槽重查会把逐日预报放在 days 中。
+        days = data.get("days", [data])
+        if isinstance(days, list):
+            for day in days:
+                if isinstance(day, dict):
+                    merge_tool_card(cards, "gaode_weather", day)
+    elif key == ("gaode", "accommodation"):
+        merge_tool_card(cards, "gaode_hotel_search", data)
+    elif key == ("gaode", "destination") and ("pois" in data or "results" in data):
+        merge_tool_card(cards, "gaode_poi_search", data)
+    elif key == ("bazi", "calendar") and "almanac" not in cards:
+        merge_tool_card(cards, "lucky_day", data)
 
 
 def parse_poi_list(raw_content: str, limit: int = 8) -> list[dict[str, str]]:
@@ -225,7 +340,7 @@ def parse_poi_list(raw_content: str, limit: int = 8) -> list[dict[str, str]]:
     return items
 
 
-def merge_tool_card(cards: dict[str, Any], tool_name: str, raw_content: str) -> dict[str, Any]:
+def merge_tool_card(cards: dict[str, Any], tool_name: str, raw_content: str | dict) -> dict[str, Any]:
     """根据工具名称将单条原始结果合入结构化卡片集合，返回本条增量变化。"""
     delta: dict[str, Any] = {}
     if tool_name == "lucky_day":
@@ -237,9 +352,18 @@ def merge_tool_card(cards: dict[str, Any], tool_name: str, raw_content: str) -> 
         parsed = parse_weather_card(raw_content)
         if parsed:
             existing = cards.setdefault("weather", [])
-            if not any(w.get("city") == parsed["city"] for w in existing):
+            current = next((w for w in existing if w["city"] == parsed["city"]), None)
+            if current is None:
                 existing.append(parsed)
                 delta["weather"] = existing
+            else:
+                # 同城逐日证据和多日工具消息可能重叠，原有日期只展示一次。
+                days = {day["date"]: day for day in current["days"]}
+                for day in parsed["days"]:
+                    days.setdefault(day["date"], day)
+                if len(days) > len(current["days"]):
+                    current["days"] = [days[key] for key in sorted(days)[:5]]
+                    delta["weather"] = existing
     elif tool_name == "train_query":
         parsed = parse_train_card(raw_content)
         if parsed:

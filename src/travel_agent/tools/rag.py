@@ -17,7 +17,7 @@ import tempfile
 import uuid
 from collections import Counter
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock
 from typing import Iterable, Optional
 
 from langchain_core.documents import Document
@@ -25,6 +25,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from travel_agent.config import Settings, build_embeddings, get_settings
 from travel_agent.tools.airports import CITY_TO_AIRPORT_CODE
+from travel_agent.tools.policy import bounded
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,17 @@ _QUERY_SEPARATOR = re.compile(
 _GUIDE_TITLE = re.compile(r"([\u4e00-\u9fff]{2,8}?)市?(?:旅游|旅行|游玩|自由行)?攻略")
 # 城市名后跟街道后缀时保留整个街名供精确搜索。“南京路线”中的“路线”是查询意图。
 _NOT_STREET = r"(?![东南西北中]?(?:路(?!线|况|程)|街|大道|大街))"
+
+
+class SearchText(str):
+    """Keep the legacy text interface and carry an explicit match count."""
+    def __new__(cls, text, hits):
+        result = super().__new__(cls, text)
+        result.hits = hits
+        return result
+
+    def __getnewargs__(self):
+        return str(self), self.hits
 
 
 def _guide_sections(doc: Document) -> Iterable[Document]:
@@ -282,7 +294,8 @@ class TravelRAG:
 
     def _fallback_keyword_search(self, query: str, k: int) -> str:
         """向量库不可用时的轻量本地文本检索，确保示例攻略开箱可查。"""
-        candidates: list[Document] = list(self._uploaded_fallback_docs)
+        with self._lock:
+            candidates: list[Document] = list(self._uploaded_fallback_docs)
         if self.docs_directory.exists():
             for path in sorted(self.docs_directory.rglob("*")):
                 if path.is_file() and path.suffix.lower() in {".txt", ".md"}:
@@ -294,7 +307,7 @@ class TravelRAG:
                     candidates.extend(_guide_sections(doc))
 
         if not candidates:
-            return "本地知识库暂无可用攻略文档。"
+            return SearchText("本地知识库暂无可用攻略文档。", 0)
 
         terms = {term for term in _QUERY_SEPARATOR.split(query.casefold()) if len(term) >= 2}
         # 从现有城市表和本地标题识别目的地，新增城市攻略无需再登记地名。
@@ -333,34 +346,46 @@ class TravelRAG:
                 scored.append((score, doc))
 
         if not scored:
-            return f"知识库中未找到与「{query}」相关的攻略。"
+            return SearchText(f"知识库中未找到与「{query}」相关的攻略。", 0)
 
         scored.sort(key=lambda item: item[0], reverse=True)
         lines = ["（说明：向量库尚未构建，以下为本地攻略文本匹配结果）"]
         for idx, (_, doc) in enumerate(scored[:k], 1):
             source = doc.metadata.get("source", "本地文档")
             lines.append(f"[{idx}] 来源: {source}\n{doc.page_content[:500]}")
-        return "\n\n".join(lines)
+        return SearchText("\n\n".join(lines), len(lines) - 1)
 
     async def search(self, query: str, k: Optional[int] = None) -> str:
         """异步检索攻略内容（优先向量检索，未建库时自动回退本地文本匹配）。"""
-        top_k = k or self._settings.rag_search_k
-        return await asyncio.to_thread(self._search_sync, query, top_k)
+        top_k = self._settings.rag_search_k if k is None else k
+        if not query.strip() or type(top_k) is not int or top_k < 1:
+            raise ValueError("无效的知识库查询")
+        stopped = Event()
+        try:
+            return await bounded(lambda: asyncio.to_thread(self._search_sync, query.strip(), top_k, stopped))
+        finally:
+            stopped.set()
 
-    def _search_sync(self, query: str, top_k: int) -> str:
+    def _search_sync(self, query: str, top_k: int, stopped: Event) -> str:
         try:
             with self._lock:
+                if stopped.is_set():
+                    return SearchText("", 0)
                 store = self._vector_store if self._ensure_vector_store() else None
+            if stopped.is_set():
+                return SearchText("", 0)
             if store is not None:
-                docs = store.similarity_search(query, k=top_k)
+                docs = [doc for doc in store.similarity_search(query, k=top_k) if doc.page_content.strip()]
                 if not docs:
-                    return f"知识库中未找到与「{query}」相关的攻略。"
+                    return SearchText(f"知识库中未找到与「{query}」相关的攻略。", 0)
                 formatted = []
                 for idx, doc in enumerate(docs, 1):
                     source = doc.metadata.get("source", "知识库")
                     formatted.append(f"[{idx}] 来源: {source}\n{doc.page_content[:500]}")
-                return "\n\n".join(formatted)
+                return SearchText("\n\n".join(formatted), len(formatted))
         except Exception as exc:
-            logger.warning("向量检索异常，降级为本地文本匹配: %s", exc)
+            logger.warning("向量检索异常，降级为本地文本匹配: %s", type(exc).__name__)
 
+        if stopped.is_set():
+            return SearchText("", 0)
         return self._fallback_keyword_search(query, top_k)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 from travel_agent.config import Settings, get_settings
+from travel_agent.tools.policy import MAX_SECONDS, SourceFailure, bounded, classify, remaining, retry, retry_seconds
 
 logger = logging.getLogger(__name__)
 STATUS_LABELS = {"connected": "已连接", "unconfigured": "未配置", "disabled": "已禁用", "failed": "连接失败"}
@@ -28,16 +30,6 @@ _NO_PROXY_DOMAINS = (
     ".modelscope.net",
     "api-inference.modelscope.net",
     "mcp.amap.com",
-)
-_RETRYABLE_KEYWORDS = (
-    "peer closed connection",
-    "incomplete chunked read",
-    "remoteprotocolerror",
-    "timeout",
-    "timed out",
-    "connection reset",
-    "broken pipe",
-    "server disconnected",
 )
 
 
@@ -61,6 +53,7 @@ class ServerStatus:
     status: Literal["connected", "unconfigured", "disabled", "failed"]
     tools: list[str] = field(default_factory=list)
     error: Optional[str] = None
+    code: Optional[str] = None
 
 
 def _ensure_no_proxy() -> None:
@@ -123,11 +116,28 @@ class MCPManager:
 
         raw = json.loads(self.config_path.read_text(encoding="utf-8"))
         configs: list[ServerConfig] = []
-        for item in raw.get("mcp_servers", []):
+        if not isinstance(raw, dict) or not isinstance(raw.get("mcp_servers"), list):
+            raise ValueError("mcp_servers 必须为数组")
+        seen = set()
+        for item in raw["mcp_servers"]:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                raise ValueError("MCP 服务必须命名")
             name = str(item.get("name", "")).strip()
-            if not name:
-                continue
+            if not name or name in seen:
+                raise ValueError("MCP 服务名为空或重复")
+            seen.add(name)
+            if not isinstance(item.get("enabled", True), bool):
+                raise ValueError("MCP enabled 必须为布尔值")
+            for key, kind in (("url", str), ("command", str), ("args", list), ("env", dict), ("headers", dict)):
+                value = item.get(key)
+                if value is not None and not isinstance(value, kind):
+                    raise ValueError(f"MCP {key} 类型错误")
+                strings = value.values() if isinstance(value, dict) else value
+                if isinstance(value, (list, dict)) and not all(isinstance(v, str) for v in strings):
+                    raise ValueError(f"MCP {key} 必须使用字符串")
             transport = item.get("transport") or ("stdio" if item.get("command") else "sse")
+            if transport not in ("sse", "streamable_http", "stdio"):
+                raise ValueError("未知 MCP 传输类型")
             configs.append(
                 ServerConfig(
                     name=name,
@@ -201,16 +211,19 @@ class MCPManager:
         """AnyIO 传输必须在同一个任务内进入和退出。每台服务独占一个生命周期任务。"""
         try:
             async with AsyncExitStack() as stack:
-                async with asyncio.timeout(self._settings.mcp_tool_timeout):
+                async with asyncio.timeout(min(MAX_SECONDS, self._settings.mcp_tool_timeout)):
                     client = await self._open_client(cfg, stack)
                     names = await self._tool_names(client)
+                remaining()
                 self._sessions[cfg.name] = client
                 self._statuses[cfg.name] = ServerStatus(cfg.name, cfg.transport, "connected", names)
                 ready.set()
                 await self._stop.wait()
         except Exception as exc:
-            logger.warning("MCP 服务器连接失败 [%s]: %s", cfg.name, exc)
-            self._statuses[cfg.name] = ServerStatus(cfg.name, cfg.transport, "failed", error=str(exc) or type(exc).__name__)
+            failure = classify(exc)
+            logger.warning("MCP 服务器连接失败 [%s]: %s", cfg.name, failure.code)
+            self._statuses[cfg.name] = ServerStatus(cfg.name, cfg.transport, "failed",
+                                                    error=str(failure), code=failure.code)
         finally:
             self._sessions.pop(cfg.name, None)
             ready.set()
@@ -238,6 +251,7 @@ class MCPManager:
     @staticmethod
     async def _tool_names(client):
         names = []
+        cursors = set()
         cursor = None
         while True:
             page = await client.list_tools(cursor=cursor)
@@ -245,6 +259,9 @@ class MCPManager:
             cursor = page.next_cursor
             if not cursor:
                 return names
+            if cursor in cursors:
+                raise SourceFailure("INVALID_RESPONSE")
+            cursors.add(cursor)
 
     def get_statuses(self) -> dict[str, ServerStatus]:
         return dict(self._statuses)
@@ -270,7 +287,7 @@ class MCPManager:
                 self._statuses[server_name].tools = tool_names
             return tool_names
         except Exception as exc:
-            logger.warning("获取工具列表失败 [%s]: %s", server_name, exc)
+            logger.warning("获取工具列表失败 [%s]: %s", server_name, classify(exc).code)
             return []
 
     async def call_tool(
@@ -283,69 +300,59 @@ class MCPManager:
         max_retries: Optional[int] = None,
     ) -> str:
         """调用指定 MCP 服务器工具，内置超时保护、重试与结构化错误返回。"""
-        if not self._initialized:
-            await self.initialize()
-
-        session = self._sessions.get(server_name)
-        if session is None:
-            status = self._statuses.get(server_name)
-            reason = status.error if status and status.error else "服务器未连接或未在配置中注册"
-            return json.dumps(
-                {
-                    "ok": False,
-                    "error": f"MCP 服务「{server_name}」不可用：{reason}",
-                    "status": status.status if status else "unconfigured",
-                    "server": server_name,
-                    "tool": tool_name,
-                },
-                ensure_ascii=False,
-            )
-
-        effective_timeout = timeout or self._settings.mcp_tool_timeout
-        effective_retries = self._settings.mcp_max_retries if max_retries is None else max_retries
+        seconds = self._settings.mcp_tool_timeout if timeout is None else timeout
+        retries = self._settings.mcp_max_retries if max_retries is None else max_retries
+        if (
+            not isinstance(server_name, str) or not server_name.strip()
+            or not isinstance(tool_name, str) or not tool_name.strip()
+            or (arguments is not None and not isinstance(arguments, dict))
+            or type(retries) is not int or retries < 0
+            or type(seconds) not in (int, float) or not math.isfinite(seconds)
+        ):
+            return SourceFailure("INVALID_ARGUMENT").json()
         payload = {k: v for k, v in (arguments or {}).items() if v is not None}
 
-        last_exc: Optional[Exception] = None
-        for attempt in range(effective_retries + 1):
-            try:
-                if attempt > 0:
-                    await asyncio.sleep(float(attempt))
-                result = await asyncio.wait_for(
-                    session.call_tool(tool_name, arguments=payload),
-                    timeout=effective_timeout,
-                )
-                text = _extract_tool_result_text(result)
-                if result.is_error:
-                    return json.dumps({"ok": False, "error": text, "server": server_name, "tool": tool_name}, ensure_ascii=False)
-                return text
-            except Exception as exc:
-                last_exc = exc
-                err_lower = str(exc).lower()
-                is_retryable = isinstance(exc, asyncio.TimeoutError) or any(
-                    kw in err_lower for kw in _RETRYABLE_KEYWORDS
-                )
-                if is_retryable and attempt < effective_retries:
-                    logger.warning(
-                        "MCP 调用失败将重试 (%d/%d) %s.%s: %s",
-                        attempt + 1,
-                        effective_retries,
-                        server_name,
-                        tool_name,
-                        exc,
-                    )
-                    continue
-                break
+        try:
+            json.dumps(payload, allow_nan=False)
+        except (TypeError, ValueError):
+            return SourceFailure("INVALID_ARGUMENT").json()
 
-        return json.dumps(
-            {
-                "ok": False,
-                "error": f"MCP 调用失败 ({type(last_exc).__name__}): {last_exc}",
-                "server": server_name,
-                "tool": tool_name,
-                "retries": effective_retries,
-            },
-            ensure_ascii=False,
-        )
+        async def invoke():
+            if not self._initialized:
+                await self.initialize()
+            remaining()
+            session = self._sessions.get(server_name)
+            if session is None:
+                state = self._statuses.get(server_name)
+                status = state.status if state else "unconfigured"
+                code = {"unconfigured": "NOT_CONFIGURED", "disabled": "DISABLED"}.get(status)
+                failure = SourceFailure(code or (state and state.code) or "UNAVAILABLE")
+                return failure.json(status=status, server=server_name, tool=tool_name)
+
+            async def attempt():
+                result = await session.call_tool(tool_name, arguments=payload)
+                text = _extract_tool_result_text(result)
+                try:
+                    body = json.loads(text)
+                except ValueError:
+                    body = None
+                if isinstance(body, dict) and (body.get("ok") is False or body.get("error")):
+                    raise SourceFailure(body.get("code"), retryable=body.get("retryable", True),
+                                        retry_after=retry_seconds(body.get("retry_after")))
+                if getattr(result, "is_error", False) or getattr(result, "isError", False):
+                    raise SourceFailure("INVALID_RESPONSE")
+                if text.lstrip().startswith("{") and body is None:
+                    raise SourceFailure("INVALID_RESPONSE")
+                if text.strip() in ("", "[]", "{}", "null") or body == [] or body == {}:
+                    raise SourceFailure("EMPTY_RESULT")
+                return text
+
+            return await retry(attempt, retries)
+
+        try:
+            return await bounded(invoke, seconds)
+        except Exception as exc:
+            return classify(exc).json(server=server_name, tool=tool_name)
 
     async def aclose(self) -> None:
         """安全释放所有 MCP 连接资源。"""

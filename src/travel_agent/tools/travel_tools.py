@@ -12,8 +12,11 @@ from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
 from travel_agent.tools.airports import resolve_airport_code
+from travel_agent.tools.gaode import check_driving, check_places, weather_days
 from travel_agent.tools.mcp_client import MCPManager
-from travel_agent.tools.rag import TravelRAG
+from travel_agent.tools.rag import TravelRAG, SearchText
+from travel_agent.tools.policy import SourceFailure, classify, timed_tool
+from travel_agent.tools.upstreams import SERVER, DESTINATION, WEATHER, city_name
 
 _COORD_PATTERN = re.compile(r"^\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*$")
 _PRESALE_DAYS = 15
@@ -22,6 +25,8 @@ _NO_TRAINS = re.compile(r"^(?:未(?:查询到|查到|找到)|暂未(?:查询到|
 
 def tool_result_ok(content: Any) -> bool:
     """检查工具结果，未开售时至少要有一项可用的交通数据。"""
+    if isinstance(content, SearchText):
+        return content.hits > 0
     data = content
     if isinstance(content, str):
         try:
@@ -31,7 +36,28 @@ def tool_result_ok(content: Any) -> bool:
     if isinstance(data, dict):
         if data.get("presale_status") == "not_yet_on_sale":
             return any(tool_result_ok(data.get(key)) for key in ("reference_train", "driving"))
-        return bool(data) and data.get("ok") is not False
+        if data.get("ok") is False or data.get("error") or data.get("status") in ("empty", "error"):
+            return False
+        if data.get("status") in ("0", 0) and any(
+            key in data for key in ("pois", "forecasts", "casts", "lives", "geocodes", "paths")
+        ):
+            return False
+        try:
+            route = data.get("route")
+            if "paths" in data or (isinstance(route, dict) and "paths" in route) or data.keys() == {"route"}:
+                check_driving(data)
+                return True
+            if "pois" in data:
+                check_places(data)
+                return True
+            if any(key in data for key in ("forecasts", "casts", "lives")):
+                return any(isinstance(value, dict) for value in weather_days(data).values())
+        except SourceFailure:
+            return False
+        for key in ("geocodes", "return", "data", "results", "items", "hits"):
+            if key in data:
+                return bool(data[key])
+        return bool(data)
     return bool(data)
 
 
@@ -77,7 +103,7 @@ def normalize_travel_date(raw_date: str, *, today: Optional[date] = None) -> str
     cleaned = (raw_date or "").strip()
     if not cleaned:
         return ""
-    ref_today = today or date.today()
+    ref_today = today or _railway_today()
 
     month_day = re.fullmatch(r"(\d{1,2})\s*(?:月|[-/])\s*(\d{1,2})(?:日|号)?", cleaned)
     if month_day:
@@ -119,7 +145,10 @@ def normalize_city_name(raw_city: str) -> str:
 
 def is_coordinate_pair(value: str) -> bool:
     """判断字符串是否为 '经度,纬度' 坐标格式。"""
-    return bool(_COORD_PATTERN.match(value or ""))
+    if not _COORD_PATTERN.match(value or ""):
+        return False
+    lon, lat = map(float, value.split(","))
+    return abs(lon) <= 180 and abs(lat) <= 90
 
 
 def select_primary_station_code(raw_result: Any, city: str) -> Optional[str]:
@@ -138,6 +167,8 @@ def select_primary_station_code(raw_result: Any, city: str) -> Optional[str]:
 
     # 兼容按城市字典返回：{"上海": {"station_code": "SHH"}} 或 [{"station_name": ...}]
     if isinstance(data, dict):
+        if data.get("ok") is False or data.get("error"):
+            return None
         if city in data and isinstance(data[city], dict):
             val = data[city]
             return val.get("station_code") or val.get("code") or val.get("telecode")
@@ -229,6 +260,10 @@ class GaodeWeatherInput(BaseModel):
     city: str = Field(description="城市名，例如：'青岛'、'杭州'")
 
 
+class WeatherInput(GaodeWeatherInput):
+    target_date: str = Field(description="预报日期 YYYY-MM-DD")
+
+
 class GaodeGeoInput(BaseModel):
     address: str = Field(description="城市名或详细地址，例如：'上海市'、'北京天安门'")
 
@@ -276,11 +311,27 @@ def build_travel_tools(
     async def _geocode_if_needed(place: str) -> Optional[str]:
         if is_coordinate_pair(place):
             return place.replace(" ", "")
+        if _COORD_PATTERN.fullmatch(place):
+            raise SourceFailure("INVALID_ARGUMENT")
         geo_res = await mcp_manager.call_tool("Gaode Server", "maps_geo", {"address": place})
-        return extract_location_from_geo_result(geo_res)
+        if not tool_result_ok(geo_res):
+            try:
+                error = json.loads(geo_res)
+            except (ValueError, TypeError):
+                error = None
+            if isinstance(error, dict) and error.get("code"):
+                raise SourceFailure(error["code"], retryable=error.get("retryable", True))
+            raise SourceFailure("EMPTY_RESULT")
+        coordinates = extract_location_from_geo_result(geo_res)
+        if coordinates and not is_coordinate_pair(coordinates):
+            raise SourceFailure("INVALID_RESPONSE")
+        return coordinates
 
     async def rag_search(query: str, k: int = 4) -> str:
-        return await rag.search(query=query, k=k)
+        result = await rag.search(query=query, k=k)
+        if isinstance(result, SearchText) and not result.hits:
+            return SourceFailure("EMPTY_RESULT").json()
+        return result
 
     async def gaode_poi_search(keywords: str, city: str = "") -> str:
         args: dict[str, Any] = {"keywords": keywords.strip()}
@@ -311,20 +362,39 @@ def build_travel_tools(
         origin_coords, dest_coords = await asyncio.gather(
             _geocode_if_needed(origin),
             _geocode_if_needed(destination),
+            return_exceptions=True,
         )
+        for value in (origin_coords, dest_coords):
+            if isinstance(value, BaseException):
+                raise value
         if not origin_coords or not dest_coords:
             return json.dumps(
                 {
                     "ok": False,
-                    "error": f"无法解析起点({origin})或终点({destination})坐标，无法规划自驾路线。",
+                    "code": "EMPTY_RESULT",
+                    "error": "无法解析起点或终点坐标，无法规划自驾路线。",
                 },
                 ensure_ascii=False,
             )
-        return await mcp_manager.call_tool(
+        raw = await mcp_manager.call_tool(
             "Gaode Server",
             "maps_direction_driving",
             {"origin": origin_coords, "destination": dest_coords},
         )
+        # The legacy combined tool can forward this response directly to cards.
+        # Preserve MCP errors and older plain-text distance summaries.
+        try:
+            body = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            if raw.lstrip().startswith(("{", "[")):
+                raise SourceFailure("INVALID_RESPONSE") from None
+            return raw
+        if isinstance(body, dict) and (
+            body.get("ok") is False or body.get("error") or body.get("status") in ("empty", "error")
+        ):
+            return raw
+        check_driving(body)
+        return raw
 
     async def _lookup_station_code(city: str) -> Optional[str]:
         res = await mcp_manager.call_tool(
@@ -348,10 +418,10 @@ def build_travel_tools(
         try:
             target = datetime.strptime(norm_date, "%Y-%m-%d").date()
         except ValueError:
-            target = None
+            return SourceFailure("INVALID_ARGUMENT").json()
         ticket_date = norm_date
         train_key = "train"
-        if target and is_beyond_12306_presale(target, today):
+        if is_beyond_12306_presale(target, today):
             ticket_date = pick_reference_train_date(target, today)
             sale_date = (target - timedelta(days=_PRESALE_DAYS - 1)).isoformat()
             result.update(
@@ -366,10 +436,6 @@ def build_travel_tools(
             train_key = "reference_train"
 
         async def _query_train() -> str:
-            if target is None:
-                return json.dumps(
-                    {"ok": False, "error": "请提供有效的出发日期（YYYY-MM-DD）。"}, ensure_ascii=False
-                )
             from_code, to_code = await asyncio.gather(
                 _lookup_station_code(norm_origin),
                 _lookup_station_code(norm_dest),
@@ -399,9 +465,9 @@ def build_travel_tools(
                 or _NO_TRAINS.match(text)
             ):
                 message = f"12306 暂未返回 {ticket_date} 从{norm_origin}到{norm_dest}的车次信息，请稍后在 12306 核实。"
-                response = json.dumps({"ok": False, "error": message}, ensure_ascii=False)
+                response = json.dumps({"ok": False, "error": message, "code": "EMPTY_RESULT"}, ensure_ascii=False)
             elif isinstance(response, Exception):
-                response = json.dumps({"ok": False, "error": str(response)}, ensure_ascii=False)
+                response = classify(response).json()
             result[key] = response
         result["ok"] = any(tool_result_ok(result[key]) for key in queries)
         return json.dumps(result, ensure_ascii=False)
@@ -410,15 +476,17 @@ def build_travel_tools(
         dep_code = resolve_airport_code(origin)
         arr_code = resolve_airport_code(destination)
         norm_date = normalize_travel_date(date)
+        try:
+            datetime.strptime(norm_date, "%Y-%m-%d")
+        except ValueError:
+            return SourceFailure("INVALID_ARGUMENT").json()
 
         if not dep_code or not arr_code:
             return json.dumps(
                 {
                     "ok": False,
-                    "error": (
-                        f"无法将出发地({origin}->{dep_code})或目的地({destination}->{arr_code})"
-                        "解析为有效 IATA 机场三字码，建议改查火车或自驾。"
-                    ),
+                    "code": "INVALID_ARGUMENT",
+                    "error": "无法将出发地或目的地解析为有效 IATA 机场三字码，建议改查火车或自驾。",
                 },
                 ensure_ascii=False,
             )
@@ -431,6 +499,10 @@ def build_travel_tools(
 
     async def lucky_day(date: str) -> str:
         norm_date = normalize_travel_date(date)
+        try:
+            datetime.strptime(norm_date, "%Y-%m-%d")
+        except ValueError:
+            return SourceFailure("INVALID_ARGUMENT").json()
         return await mcp_manager.call_tool(
             "bazi Server",
             "getChineseCalendar",
@@ -440,7 +512,27 @@ def build_travel_tools(
     async def web_search(query: str) -> str:
         return await mcp_manager.call_tool("biying Server", "bing_search", {"query": query.strip()})
 
+    async def open_meteo_weather(city: str, target_date: str) -> str:
+        try:
+            target = date.fromisoformat(target_date)
+        except ValueError:
+            raise SourceFailure("INVALID_ARGUMENT") from None
+        if not 0 <= (target - _railway_today()).days < 16:
+            raise SourceFailure("DATE_OUT_OF_RANGE")
+        return await mcp_manager.call_tool(SERVER, WEATHER, {"city": city_name(city), "target_date": target.isoformat()})
+
+    async def wikidata_destination(city: str) -> str:
+        return await mcp_manager.call_tool(SERVER, DESTINATION, {"city": city_name(city)})
+
     tools: list[StructuredTool] = [
+        StructuredTool.from_function(
+            coroutine=open_meteo_weather, name=WEATHER,
+            description="查询明确城市及日期的 Open-Meteo 逐日气温。", args_schema=WeatherInput,
+        ),
+        StructuredTool.from_function(
+            coroutine=wikidata_destination, name=DESTINATION,
+            description="按城市核对 Wikidata 目的地资料及出处。", args_schema=GaodeWeatherInput,
+        ),
         StructuredTool.from_function(
             coroutine=rag_search,
             name="rag_search",
@@ -507,4 +599,6 @@ def build_travel_tools(
             )
         )
 
+    for tool in tools:
+        tool.coroutine = timed_tool(tool.coroutine)
     return tools

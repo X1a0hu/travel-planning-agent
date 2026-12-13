@@ -2,23 +2,29 @@
 
 import argparse
 import asyncio
+import json
 from uuid import uuid4
 
 from langgraph.checkpoint.memory import MemorySaver
 
-from travel_agent.graph import build_travel_graph, invoke_travel_graph
+from travel_agent.graph import build_travel_graph, invoke_travel_graph, project_result
 from travel_agent.tools import MCPManager
 
 
-async def run(query: str | None):
+async def run(query: str | None, *, output_json: bool = False):
     manager = MCPManager()
     saver = MemorySaver()
     try:
         graph = build_travel_graph(mcp_manager=manager, checkpointer=saver)
         thread_id = str(uuid4())
+
+        async def submit(message):
+            state = await invoke_travel_graph(graph, message, thread_id=thread_id)
+            result = project_result(state)
+            print(json.dumps(result, ensure_ascii=False) if output_json else result["final_answer"])
+
         if query is not None:
-            state = await invoke_travel_graph(graph, query, thread_id=thread_id)
-            print(state["final_answer"])
+            await submit(query)
             return
         print("旅行规划助手 · 输入 /reset 开启新行程，/quit 退出。")
         while True:
@@ -33,8 +39,7 @@ async def run(query: str | None):
                 thread_id = str(uuid4())
                 print("已清空本次会话。")
             elif text:
-                state = await invoke_travel_graph(graph, text, thread_id=thread_id)
-                print(state["final_answer"])
+                await submit(text)
     finally:
         await manager.aclose()
 
@@ -42,8 +47,10 @@ async def run(query: str | None):
 def main():
     parser = argparse.ArgumentParser(description="智能旅行规划助手")
     parser.add_argument("--query", help="单次查询；省略此参数进入多轮对话")
+    parser.add_argument("--json", action="store_true", help="输出结构化规划结果")
+    args = parser.parse_args()
     try:
-        asyncio.run(run(parser.parse_args().query))
+        asyncio.run(run(args.query, output_json=args.json))
     except KeyboardInterrupt:
         pass
     except Exception as exc:

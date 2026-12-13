@@ -3,35 +3,35 @@
     {
       "name": "12306 Server",
       "transport": "sse",
-      "url": "https://your-12306-mcp-server-url/sse",
+      "url": "",
       "enabled": true,
       "description": "火车票与站点代码查询服务（支持 sse / streamable_http / stdio）"
     },
     {
       "name": "Gaode Server",
       "transport": "sse",
-      "url": "https://your-gaode-mcp-server-url/sse",
+      "url": "",
       "enabled": true,
       "description": "高德地图服务（POI、酒店、天气、地理编码、自驾路线）"
     },
     {
       "name": "bazi Server",
       "transport": "sse",
-      "url": "https://your-bazi-mcp-server-url/sse",
+      "url": "",
       "enabled": true,
       "description": "农历与黄历吉日服务"
     },
     {
       "name": "flight Server",
       "transport": "sse",
-      "url": "https://your-flight-mcp-server-url/sse",
+      "url": "",
       "enabled": true,
       "description": "国内航班查询服务（可选）"
     },
     {
       "name": "biying Server",
       "transport": "sse",
-      "url": "https://your-bing-mcp-server-url/sse",
+      "url": "",
       "enabled": false,
       "description": "必应实时联网搜索服务（可选）"
     }

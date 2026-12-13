@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from functools import lru_cache
+from threading import RLock
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -43,8 +43,9 @@ class ModelEndpoint:
         """用于界面展示的脱敏端点标签（不包含任何密钥）。"""
         if not self.base_url:
             return "OpenAI 官方"
-        host = urlparse(self.base_url).netloc
-        return host or self.base_url
+        endpoint = urlparse(self.base_url)
+        host = endpoint.hostname or "自定义端点"
+        return f"{host}:{endpoint.port}" if endpoint.port else host
 
 
 class Settings(BaseSettings):
@@ -244,16 +245,83 @@ class Settings(BaseSettings):
         return self.get_embedding_endpoint() is not None
 
 
-@lru_cache(maxsize=1)
+_settings_lock = RLock()
+_current_settings: Settings | None = None
+
+
 def get_settings() -> Settings:
-    """获取缓存的全局配置对象。"""
+    """读取已发布配置。"""
+    global _current_settings
+    with _settings_lock:
+        if _current_settings is None:
+            _current_settings = Settings()
+        return _current_settings
+
+
+def read_settings() -> Settings:
+    """独立读取候选，失败时不影响运行中实例。"""
     return Settings()
 
 
+def publish_settings(settings: Settings) -> Settings:
+    global _current_settings
+    with _settings_lock:
+        _current_settings = settings
+        return settings
+
+
 def reload_settings() -> Settings:
-    """清除缓存并重新加载配置（测试或热更新用）。"""
-    get_settings.cache_clear()
-    return get_settings()
+    return publish_settings(read_settings())
+
+
+def validate_candidate(settings: Settings) -> None:
+    """在建立连接之前拒绝无效的超时、端点和歧义的服务配置。"""
+    import math
+
+    for value in (settings.llm_timeout, settings.mcp_tool_timeout):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("超时配置无效")
+    if min(settings.llm_max_retries, settings.mcp_max_retries, settings.rag_chunk_overlap) < 0:
+        raise ValueError("重试次数或分块重叠无效")
+    if min(settings.default_max_research_steps, settings.rag_search_k, settings.rag_batch_size,
+           settings.rag_chunk_size - settings.rag_chunk_overlap) < 1:
+        raise ValueError("调研轮数或检索配置无效")
+
+    def check_url(value: str) -> None:
+        url = urlparse(value)
+        if url.scheme not in {"http", "https"} or not url.hostname or url.port == 0:
+            raise ValueError("服务地址无效")
+
+    for value in (settings.openai_base_url, settings.embedding_base_url, settings.reasoning_base_url):
+        if value.strip():
+            check_url(value.strip())
+
+    path = settings.resolved_mcp_config_path
+    if not path.exists() and settings.mcp_config_path == Settings.model_fields["mcp_config_path"].default:
+        return
+    servers = json.loads(path.read_text(encoding="utf-8"))["mcp_servers"]
+    if not isinstance(servers, list):
+        raise ValueError("mcp_servers 必须是数组")
+    names = set()
+    for server in servers:
+        name = server["name"].strip()
+        if not name or name in names:
+            raise ValueError("服务名为空或重复")
+        names.add(name)
+        if not isinstance(server.get("enabled", True), bool):
+            raise ValueError("enabled 必须是布尔值")
+        transport = server.get("transport") or ("stdio" if server.get("command") else "sse")
+        if transport not in {"sse", "streamable_http", "stdio"}:
+            raise ValueError("不支持的传输协议")
+        if transport != "stdio" and server.get("url") and server.get("enabled", True):
+            check_url(server["url"].strip())
+        args = server.get("args") or []
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            raise ValueError("启动参数无效")
+        for field_name in ("headers", "env"):
+            mapping = server.get(field_name) or {}
+            if not isinstance(mapping, dict) or not all(isinstance(v, str) for v in mapping.values()):
+                raise ValueError("服务配置无效")
 
 
 def build_chat_model(

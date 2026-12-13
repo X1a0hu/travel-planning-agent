@@ -4,29 +4,20 @@ from typing import Annotated, Any, Literal, Optional
 
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
-from pydantic import BaseModel, Field, field_validator
 from typing_extensions import TypedDict
+
+try:
+    import travel_agent.contracts as contracts
+except ModuleNotFoundError as exc:
+    if exc.name != "travel_agent.contracts":
+        raise
+    contracts = None
+    from travel_agent.graph._legacy import TripRequest
+else:
+    TripRequest = contracts.TripRequest
 
 QueryMode = Literal["simple", "full", "clarify"]
 ScenarioType = Literal["simple", "complex", "multi_destination"]
-
-
-class TripRequest(BaseModel):
-    origin: str = ""
-    destinations: list[str] = Field(default_factory=list)
-    travel_days: int = 0
-    budget: float = 0.0
-    travel_date: str = ""
-    preferences: list[str] = Field(default_factory=list)
-    is_round_trip: bool = True
-    has_special_needs: bool = False
-    needs_deep_analysis: bool = False
-    is_new_trip: bool = False
-
-    @field_validator("destinations", mode="before")
-    @classmethod
-    def accept_destination_text(cls, value):
-        return [value] if isinstance(value, str) else value
 
 
 class TravelAgentState(TypedDict, total=False):
@@ -42,3 +33,17 @@ class TravelAgentState(TypedDict, total=False):
     research_steps: int
     max_research_steps: int
     final_answer: str
+    missing_field_codes: list[str]
+    itinerary: dict[str, Any] | None
+    sources: dict[str, Any]
+    error: dict[str, Any] | None
+    savings: float | None
+    savings_items: list[dict[str, Any]]
+    # 工作区与上一次成功的投影分开，避免调研中途覆盖已校验的证据。
+    required_calls: list[dict[str, Any]]
+    dated_calls: list[dict[str, Any]]
+    draft_plan: dict[str, Any] | None
+    pending_sources: dict[str, Any]
+    previous_request: dict[str, Any]
+    reduce_budget: bool
+    today: str
