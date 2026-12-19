@@ -266,6 +266,81 @@ def year_end_result(*, budget=0):
     return dict(data.model_dump(mode="json"), run_id="R1", result_version="V1")
 
 
+def test_expired_resume_before_first_frame_keeps_manual_weather_retry():
+    js("""
+const t = new WorkbenchThread("T1");
+const first = t.start("上海到南京跨年两天", 4);
+first.input.run_id = "r1";
+await subscribe(t, first, noop, async () => new Response(frame(first, 1, "done", fixture)));
+assert.equal(t.state, "partial");
+const base = t.result, saved = structuredClone(base), weather = base.sources.items[0];
+t.selectedDay = 2;
+t.pane = "detail";
+t.expanded.add("w");
+t.scroll.detail = {id:"w", offset:74};
+const cut = t.start("压缩预算", 4);
+cut.input.run_id = "r2";
+const requests = [];
+const request = async (_, opts) => {
+  requests.push(JSON.parse(opts.body));
+  if (requests.length === 1) return new Response("id: 1\\nevent: stage\\n");
+  return Response.json({code:"RUN_EXPIRED"}, {status:410});
+};
+await subscribe(t, cut, noop, request);
+assert.equal(t.state, "interrupted");
+assert.equal(cut.seq, 0);
+assert.deepEqual(requests, [cut.input]);
+await subscribe(t, cut, noop, request);
+assert(cut.terminal && !cut.interrupted && !t.busy);
+assert.equal(cut.code, "RUN_EXPIRED");
+assert.equal(t.draft, "压缩预算");
+assert.equal(t.result, base);
+assert.deepEqual(t.result, saved);
+assert.equal(t.result.itinerary.budget.limit, 1500);
+assert.equal(t.selectedDay, 2);
+assert.equal(t.pane, "detail");
+assert(t.expanded.has("w"));
+assert.deepEqual(t.scroll.detail, {id:"w", offset:74});
+assert(t.canRetry(weather));
+assert.match(details(t), /重查天气/);
+await subscribe(t, cut, noop, request);
+await new Promise(resolve => setImmediate(resolve));
+assert.deepEqual(requests, [cut.input, {thread_id:"T1", run_id:"r2", after_seq:0}]);
+
+const retry = t.start("", 4, "w");
+assert.deepEqual(retry.input.retry_source, {base_run_id:"r1", base_result_version:"v1", evidence_id:"w"});
+t.fail(cut, {code:"RESULT_EXPIRED"}, 410);
+assert(!t.accept(cut, "done", {...base, ...cut.input, seq:1, result_version:"late"}));
+assert(t.canRetry(weather) && t.result === base && t.run === retry);
+await subscribe(t, retry, noop, async (_, opts) => {
+  requests.push(JSON.parse(opts.body));
+  const item = {...weather, status:"ok", error:null, valid_date:weather.target_date, data:{temperature_max_c:12}};
+  return new Response(frame(retry, 1, "done", {base_result_version:"v1", result_version:"v2",
+    updated_evidence_id:"w", sources:{items:[item], failed_ids:[], conflicts:[], aggregate_status:"ok"}}));
+});
+assert.equal(requests.length, 3);
+assert.deepEqual(requests[2], retry.input);
+assert.equal(t.result.result_version, "v2");
+assert.equal(t.result.itinerary, base.itinerary);
+assert.equal(t.selectedDay, 2);
+""", dict(year_end_result(budget=1500), run_id="r1", result_version="v1"))
+
+
+def test_explicit_result_failures_take_precedence_over_http_status():
+    js("""
+for (const code of ["RESULT_EXPIRED", "STALE_RESULT", "THREAD_RESET"]) {
+  const t = new WorkbenchThread("T1");
+  t.result = fixture;
+  const run = t.start("调整行程", 4);
+  await subscribe(t, run, noop, async () => Response.json({code}, {status:410}));
+  assert.equal(run.code, code);
+  assert.equal(t.result, fixture);
+  assert(t.expired && !t.canRetry(fixture.sources.items[0]));
+  assert.equal(t.start("", 4, "w"), null);
+}
+""", year_end_result())
+
+
 def test_timeline_matches_request_cities_days_and_budget():
     js("""
 const {trip_request: trip, itinerary: plan} = fixture;

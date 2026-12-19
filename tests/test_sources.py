@@ -98,6 +98,73 @@ async def test_required_sources_dedup_and_targeted_retry():
     assert len(calls) == 5
 
 
+@pytest.mark.parametrize("body", [
+    dict(dep="SHA", arr="PEK", date=DAY, flights=[{"flightNo": "MU5101"}, {"flight_no": "CA1502"}]),
+    {"flights": [dict(flightNumber="9C1234", departure="上海市", arrival="北京", departureDate=DAY)]},
+    dict(flightDate=DAY, flights=[dict(flight_number="CA 1502", depAirportCode="sha", arrAirportCode="PEK")]),
+    dict(origin="上海", destination="PEK", flights=[dict(number="CA1502", dep_date=DAY)]),
+    dict(date=DAY, flights=[{"flight": "CA1502", "from": "SHA", "to": "PEK"}]),
+    dict(dep="SHA", flights=[dict(flightNo="MU5101", flight_no="mu 5101", departureCode="SHA",
+                                 arrivalCode="PEK", date=DAY)]),
+])
+async def test_flight_live_evidence_matches_query(body):
+    call = AsyncMock(return_value=json.dumps(body))
+    run = run_for(call)
+    route = {"origin": "上海", "destination": "北京"}
+    item, = await run.query("flight_query", dict(route, date=DAY))
+    call.assert_awaited_once_with("flight Server", "searchFlightsByDepArr", dict(dep="SHA", arr="PEK", date=DAY))
+    assert item["status"] == "ok" and item["kind"] == "live" and item["source"] == "flight"
+    assert item["target"] == route and item["valid_date"] == item["target_date"] == DAY
+    assert item["data"] == body and run.sources["failed_ids"] == []
+
+
+@pytest.mark.parametrize("body", [
+    "upstream exception: private",
+    {"ok": False, "error": "private"},
+    {"message": "private"},
+    [{"flightNo": "MU5101"}],
+    {"flights": "private"},
+    {"flights": []},
+    {"flights": [None]},
+    {"flights": [{"flightNo": "MU5101"}]},
+    dict(dep="SHA", date=DAY, flights=[{"flightNo": "MU5101"}]),
+    dict(dep="SHA", arr="PEK", flights=[{"flightNo": "MU5101"}]),
+    dict(dep="SHA", arr="PEK", flights=[dict(flightNo="MU5101", date=DAY), dict(flightNo="CA1502")]),
+    dict(dep="PEK", arr="SHA", date=DAY, flights=[{"flightNo": "MU5101"}]),
+    dict(dep="SHA", arr="PEK", date="2026-12-14", flights=[{"flightNo": "MU5101"}]),
+    dict(dep="SHA", arr="PEK", date="2026-02-30", flights=[{"flightNo": "MU5101"}]),
+    dict(dep="PVG", arr="PEK", date=DAY, flights=[dict(flightNo="MU5101", origin="上海")]),
+    dict(dep="SHA", arr="PEK", date=DAY, flights=[dict(flightNo="MU5101", destination="杭州")]),
+    dict(dep="SHA", arr="PEK", date=DAY, flights=[dict(flightNo="MU5101", flight_date="2026-12-14")]),
+    dict(dep="SHA", arr="PEK", date=DAY, flights=[dict(flightNo="MU5101", departureCode="PVG")]),
+    dict(dep="SHA", arr="PEK", date=DAY, flights=[dict(flightNo="MU5101", flight_number="CA1502")]),
+    dict(dep="SHA", arr="PEK", date=DAY, flightNo="CA1502", flights=[dict(flightNo="MU5101")]),
+    dict(dep="SHA", arr="PEK", date=DAY, flightNo="MU5101", flights=[{}]),
+    dict(dep="SHA", arr="PEK", date=DAY, flights=[{"flightNo": "MU5101", "dep": "上海 private"}]),
+    dict(dep="SHA", arr="PEK", date=DAY, status="ERROR", message="private", flights=[{"flightNo": "MU5101"}]),
+    dict(dep="SHA", arr="PEK", date=DAY, flights=[{"flightNo": "MU5101"}, {"flightNo": "CA1502", "arr": None}]),
+    dict(dep="SHA", arr="PEK", date=DAY, flights=[{"flightNo": "MU5101", "error": "private"}]),
+    dict(dep="SHA", arr="PEK", date=DAY, flights=[{}]),
+    *(dict(dep="SHA", arr="PEK", date=DAY, flights=[{"flightNo": value}])
+      for value in (None, False, 1234, " ", "1234", "MU0000", "unknown", "MU5101 private")),
+])
+async def test_bad_flight_does_not_discard_other_evidence(body):
+    raw = body if isinstance(body, str) else json.dumps(body)
+    call = AsyncMock(side_effect=[raw, json.dumps(dict(city="北京", entity_id="Q956"))])
+    run = run_for(call)
+    item, = await run.query("flight_query", dict(origin="上海", destination="北京", date=DAY))
+    call.assert_awaited_once_with("flight Server", "searchFlightsByDepArr", dict(dep="SHA", arr="PEK", date=DAY))
+    empty = body == {"flights": []}
+    assert item["status"] == ("empty" if empty else "error")
+    assert item["error"] == SourceFailure("EMPTY_RESULT" if empty else "INVALID_RESPONSE").detail()
+    assert item["data"] is item["valid_date"] is None and item["target_date"] == DAY
+    peer, = await run.query(DESTINATION, {"city": "北京"})
+    assert peer["status"] == "ok" and peer["data"]["entity_id"] == "Q956"
+    result = run.sources
+    assert result["aggregate_status"] == "partial" and result["failed_ids"] == [item["evidence_id"]]
+    assert result["items"] == [item, peer] and "private" not in str(result)
+
+
 async def test_reference_keeps_route_and_date():
     async def call(server, name, args, **kwargs):
         if name == "get-stations-code-in-city":

@@ -94,12 +94,16 @@ def test_request_identity_and_defaults():
 
 
 @pytest.mark.parametrize("limit", [None, 2000])
-async def test_three_turns_and_new_trip(limit):
+@pytest.mark.parametrize("origin_patch", [
+    TripRequest(destinations=["上海市"]).model_dump(),
+    {"destinations": ["上海"], "is_new_trip": True},
+])
+async def test_three_turns_and_new_trip(limit, origin_patch):
     call = AsyncMock(return_value=json.dumps({"city": "杭州", "entity_id": "Q4970"}))
     first = {"destinations": "杭州", "travel_days": 3, "budget": limit or 0,
              "preferences": ["两人"], "is_round_trip": False}
     graph = graph_for(
-        [first, TripRequest(destinations=["上海市"]).model_dump(),
+        [first, origin_patch,
          TripRequest(budget=1200, travel_days=1, destinations=["南京"]).model_dump(),
          {"is_new_trip": True, "destinations": ["青岛"], "travel_days": 2}],
         [plan(limit=limit), plan(total=1500, limit=limit)],
@@ -113,6 +117,7 @@ async def test_three_turns_and_new_trip(limit):
     call.assert_not_awaited()
     assert public_result(question).query_mode == "clarify"
     previous = await ask("上海")
+    assert previous["trip_request"] == TripRequest(**first, origin="上海").model_dump()
     assert previous["itinerary"]["day_count"] == 3
     assert public_result(previous).itinerary.budget.estimated_total == 1800
     call.assert_awaited_once_with(SERVER, DESTINATION, {"city": "杭州"})
@@ -134,8 +139,17 @@ async def test_three_turns_and_new_trip(limit):
     fresh = await ask("换个行程，去青岛两天")
     assert fresh["itinerary"] is None and fresh["r1_strategy"] is None
     assert fresh["sources"]["items"] == [] and len(fresh["messages"]) == 2
-    assert fresh["trip_request"]["origin"] == "" and fresh["trip_request"]["budget"] == 0
+    assert fresh["trip_request"] == TripRequest(is_new_trip=True, destinations=["青岛"], travel_days=2).model_dump()
     assert call.await_count == 2
+
+
+async def test_explicit_new_trip_while_awaiting_origin():
+    fresh = {"is_new_trip": True, "destinations": ["上海"], "travel_days": 2}
+    graph = graph_for([{"destinations": ["杭州"], "travel_days": 3, "budget": 2000}, fresh], [])
+    first = await invoke_travel_graph(graph, "杭州三天，预算2000元", thread_id="change")
+    assert first["missing_fields"] == ["出发地"]
+    changed = await invoke_travel_graph(graph, "换个行程，去上海两天", thread_id="change")
+    assert changed["trip_request"] == TripRequest(**fresh).model_dump()
 
 
 async def test_explicit_patch_clears_and_default_values_across_turns():

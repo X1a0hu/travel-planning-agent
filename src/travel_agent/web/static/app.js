@@ -1,4 +1,4 @@
-import { WorkbenchThread } from "./session.js?v=c4a9b6dadf";
+import { WorkbenchThread } from "./session.js?v=75a0f7ca78";
 import { subscribe } from "./stream.js";
 import { board, details, reference, sourceCard, aggregate, conflicts, transportText } from "./itinerary.js?v=35d5823c27";
 import { escapeHtml } from "./escape.js";

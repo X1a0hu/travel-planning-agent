@@ -103,6 +103,17 @@ def merge_request(state, patch, query, today):
         return TripRequest.model_validate({**previous, "is_new_trip": False}), True
     if not isinstance(patch, TripPatch):
         patch = _legacy_patch(patch, query, defaults)
+    # 仅追问出发地时，单城市答复优先于提取器误判的新行程和目的地。
+    if previous and state.get("missing_fields") == ["出发地"]:
+        reply = query.strip(" 。，！")
+        city = normalize_city_name(reply)
+        candidates = [patch.origin, *(patch.destinations or [])]
+        single = reply in (city, city + "市")
+        recognized = city in CITY_TO_AIRPORT_CODE or any(
+            city == normalize_city_name(c) for c in candidates if c
+        )
+        if city and single and recognized:
+            patch = TripPatch(origin=city)
     new_trip = patch.is_new_trip
     changes = {
         key: defaults[key] if value is None else value
@@ -110,16 +121,6 @@ def merge_request(state, patch, query, today):
     }
     reduce = bool(previous and not new_trip and _REDUCE.search(query))
     if previous and not new_trip:
-        if state.get("missing_fields") == ["出发地"]:
-            reply = query.strip(" 。，！")
-            city = normalize_city_name(reply)
-            candidates = [patch.origin, *(patch.destinations or [])]
-            single = reply in (city, city + "市")
-            recognized = city in CITY_TO_AIRPORT_CODE or any(
-                city == normalize_city_name(c) for c in candidates if c
-            )
-            if city and single and recognized:
-                changes = {"origin": city}
         changes = {**previous, **changes, "is_new_trip": False}
     if changes.get("travel_date") and (new_trip or changes["travel_date"] != previous.get("travel_date")):
         normalized = normalize_travel_date(changes["travel_date"], today=today)

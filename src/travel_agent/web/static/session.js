@@ -9,7 +9,7 @@ const progressLabels = {
   tool_start: "正在查询资料", tool_result: "已收到查询结果", cards: "已整理资料",
 };
 const transient = new Set(["TIMEOUT", "NETWORK_ERROR", "RATE_LIMITED", "UNAVAILABLE"]);
-const expired = new Set(["RESULT_EXPIRED", "RUN_EXPIRED", "STALE_RESULT", "THREAD_RESET"]);
+const resultErrors = new Set(["RESULT_EXPIRED", "STALE_RESULT", "THREAD_RESET"]);
 
 function sameSource(a, b) {
   return a && b && b.status === "ok" && b.data != null && !b.error && b.target &&
@@ -159,8 +159,8 @@ export class Thread {
   fail(run, data, httpStatus) {
     if (this.run !== run || run.terminal || run.generation !== this.generation) return;
     run.terminal = true;
-    run.code = httpStatus === 410 && !run.input.retry_source ? "RUN_EXPIRED" :
-      data.code || (httpStatus === 503 ? "MODEL_NOT_CONFIGURED" : "REQUEST_FAILED");
+    run.code = data.code || (httpStatus === 410 && !run.input.retry_source ? "RUN_EXPIRED" :
+      httpStatus === 503 ? "MODEL_NOT_CONFIGURED" : "REQUEST_FAILED");
     run.status = typeof data.detail === "string" ? data.detail : data.error || "请求失败，请检查输入。";
     if (run.code === "MODEL_NOT_CONFIGURED") {
       run.status = "模型尚未配置。请打开设置，重载配置后再发送。";
@@ -169,7 +169,7 @@ export class Thread {
     }
     if (!run.input.retry_source && !this.draft) this.draft = run.draft;
     const retry = run.input.retry_source;
-    if (expired.has(run.code) && (!retry || this.result?.result_version === retry.base_result_version)) {
+    if (resultErrors.has(run.code) && (!retry || this.result?.result_version === retry.base_result_version)) {
       this.expired = true;
     }
     if (retry && (run.code === "SOURCE_NOT_RETRYABLE" || data.retryable === false) &&

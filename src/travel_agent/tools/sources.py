@@ -30,7 +30,7 @@ from uuid import uuid4
 
 from travel_agent.contracts import SourceCollection, SourceResult
 
-from .airports import CITY_TO_AIRPORT_CODE
+from .airports import CITY_TO_AIRPORT_CODE, resolve_airport_code
 from .gaode import check_driving, check_places, weather_days
 from .policy import MAX_SECONDS, SourceFailure, bounded, classify, remaining
 from .upstreams import DESTINATION, WEATHER
@@ -123,8 +123,75 @@ def _payload(raw):
     return raw
 
 
+_FLIGHT_ALIASES = {
+    alias: field
+    for field, aliases in {
+        "dep": ("dep", "depcode", "depairport", "depairportcode", "depcity", "depcitycode", "departure",
+                "departurecode", "departureairport", "departureairportcode", "departurecity",
+                "origin", "origincode", "from", "fromcity"),
+        "arr": ("arr", "arrcode", "arrairport", "arrairportcode", "arrcity", "arrcitycode", "arrival",
+                "arrivalcode", "arrivalairport", "arrivalairportcode", "arrivalcity",
+                "destination", "destinationcode", "to", "tocity"),
+        "date": ("date", "depdate", "departdate", "departuredate", "flightdate", "validdate", "traveldate"),
+        "number": ("flightno", "flightnumber", "flightnum", "flightcode", "flight", "number", "no", "航班号"),
+    }.items()
+    for alias in aliases
+}
+_FLIGHT_NUMBER = re.compile(r"(?:[A-Z][A-Z0-9]|[0-9][A-Z]) ?(?!0+$)[0-9]{1,4}", re.ASCII | re.I)
+
+
+def _flight_fields(record, expected):
+    if (not isinstance(record, dict) or record.get("error") or record.get("ok") is False
+            or record.get("success") is False
+            or str(record.get("status")).strip().lower() in ("error", "failed", "empty")):
+        raise SourceFailure("INVALID_RESPONSE")
+    fields = {}
+    for key, value in record.items():
+        field = _FLIGHT_ALIASES.get(key.replace("_", "").lower())
+        if not field:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise SourceFailure("INVALID_RESPONSE")
+        value = value.strip()
+        if field == "number":
+            if not _FLIGHT_NUMBER.fullmatch(value):
+                raise SourceFailure("INVALID_RESPONSE")
+            value = value.upper().replace(" ", "")
+        elif field in ("dep", "arr"):
+            # The resolver accepts city prefixes. Reject mixed text before resolving.
+            if not re.fullmatch(r"[A-Za-z]{3}|[\u3400-\u9fff]+", value):
+                raise SourceFailure("INVALID_RESPONSE")
+            value = resolve_airport_code(value)
+        if not value or value != expected.get(field, value) or value != fields.get(field, value):
+            raise SourceFailure("INVALID_RESPONSE")
+        fields[field] = value
+    return fields
+
+
+def _check_flights(raw, args):
+    flights = raw.get("flights") if isinstance(raw, dict) else None
+    if not isinstance(flights, list):
+        raise SourceFailure("INVALID_RESPONSE")
+    if not flights:
+        raise SourceFailure("EMPTY_RESULT")
+    expected = {"dep": resolve_airport_code(args["origin"]), "arr": resolve_airport_code(args["destination"]),
+                "date": args["date"]}
+
+    # Route and date can be shared, but each row must identify its own flight.
+    shared = _flight_fields(raw, expected)
+    required = (expected.keys() - shared.keys()) | {"number"}
+    constraints = expected | shared
+    for flight in flights:
+        fields = _flight_fields(flight, constraints)
+        if not required <= fields.keys():
+            raise SourceFailure("INVALID_RESPONSE")
+
+
 def _decode(raw, name, args):
     raw = _payload(raw)
+    if name == "flight_query":
+        _check_flights(raw, args)
+        return raw
     if name == "gaode_driving" and not isinstance(raw, str):
         check_driving(raw)
         return raw
