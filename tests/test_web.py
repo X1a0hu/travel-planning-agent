@@ -212,24 +212,40 @@ def test_static_assets_and_editorial_tokens(tmp_path):
     with TestClient(app) as client:
         html = client.get("/")
         assert html.status_code == 200
-        assert "山海途研" in html.text
-        assert "trip-pill-bar" in html.text
+        assert "行序 · AI 旅行规划" in html.text and "山海途研" not in html.text
+        assert 'id="tripConditions"' in html.text and 'id="fieldPeople"' in html.text
 
         css = client.get("/static/styles.css")
         assert css.status_code == 200
-        assert "--bg-canvas: #F6F4EF;" in css.text
-        assert "--pine: #0F5C52;" in css.text
+        assert "--canvas: #F7F8FA;" in css.text
+        assert "--brand: #4338CA;" in css.text
         assert "--radius: 16px;" in css.text
         assert "--radius-sm: 12px;" in css.text
         assert "--target: 44px;" in css.text
-        assert "Noto Serif CJK SC" in css.text
+        assert "Noto Sans CJK SC" in css.text
         assert "@media print" in css.text
         assert "overscroll-behavior: contain" in css.text
         assert "prefers-reduced-motion" in css.text
 
-        for asset in ("/static/app.js", "/static/markdown.js", "/static/artwork.js", "/static/itinerary.js"):
+        for token in ("--node: #F97316;", "--paper: #FFFFFF;", "--ink: #111827;"):
+            assert token in css.text
+        for asset in ("/static/app.js", "/static/escape.js", "/static/icons.js", "/static/itinerary.js",
+                      "/static/validation.js", "/static/session.js", "/static/stream.js",
+                      "/static/services.js", "/static/planner.js", "/static/mark.svg"):
             res = client.get(asset)
-            assert res.status_code == 200
+            assert res.status_code == 200 and res.content
+        assert client.get("/static/artwork.js").status_code == 404
+        assert 'href="/static/credits.html"' in html.text
+        credits = client.get("/static/credits.html")
+        assert credits.status_code == 200
+        assert credits.text.count("https://commons.wikimedia.org/wiki/File:") == 5
+        assert credits.text.count("https://creativecommons.org/licenses/by-sa/") == 5
+        for name in ("lake", "nanjing", "hangzhou", "coast", "xian"):
+            image = client.get(f"/static/{name}.webp")
+            assert image.status_code == 200 and image.headers["content-type"] == "image/webp"
+            data = image.content
+            assert data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+            assert int.from_bytes(data[4:8], "little") + 8 == len(data)
 
 
 def test_status_upload_reset_and_unconfigured_guard(tmp_path):
@@ -362,3 +378,82 @@ def test_real_graph_checkpoint_survives_reload_then_reset(tmp_path, monkeypatch)
         assert client.post("/api/threads/reset", json={"thread_id": "follow"}).status_code == 200
         last = send("上海")
         assert last["missing_fields"] == ["目的地"] and last["trip_request"]["travel_days"] == 0
+
+
+def test_local_photo_credits():
+    from hashlib import sha256
+    from html.parser import HTMLParser
+    from pathlib import Path
+    from xml.etree.ElementTree import TreeBuilder
+
+    static = Path(__file__).resolve().parents[1] / "src/travel_agent/web/static"
+    commons = "https://commons.wikimedia.org/wiki/File:"
+    by_sa = "https://creativecommons.org/licenses/by-sa/"
+    # Pin the shipped WebP bytes together with the attribution of each original.
+    photos = {
+        "lake.webp": (
+            "2492917bd33482aadaa6c45d258ea4be2a0372bb55ab3d0e452ab64ff5b0c5e8",
+            "杭州西湖晨景", "Carlos Adampol Galindo",
+            ("Hangzhou (15730606661).jpg", commons + "Hangzhou_%2815730606661%29.jpg"),
+            ("CC BY-SA 2.0", by_sa + "2.0/"),
+        ),
+        "nanjing.webp": (
+            "0b85b1cfb10739deec4ed0c6d442461980bcf9ba3d1f4db2cc3dfc891241d41c",
+            "南京秦淮河", "汮汐",
+            ("秦淮河夜景.jpg", commons + "%E7%A7%A6%E6%B7%AE%E6%B2%B3%E5%A4%9C%E6%99%AF.jpg"),
+            ("CC BY-SA 4.0", by_sa + "4.0/"),
+        ),
+        "hangzhou.webp": (
+            "1d55a87db3744618fb4cc5bcb4fe74f9a016ae807df1e03b21e0a471195200f1",
+            "杭州西湖与雷峰塔", "Louisa Salazar",
+            ("West Lake - Hangzhou, China.jpg", commons + "West_Lake_-_Hangzhou%2C_China.jpg"),
+            ("CC BY-SA 3.0", by_sa + "3.0/"),
+        ),
+        "coast.webp": (
+            "16e76912933e4d459079fb537d94feb5f38b4e8d49ee332fd6705d44f731e4ca",
+            "青岛海滨", "Vitsuha",
+            ("Qingdao Zhanqiao.jpg", commons + "Qingdao_Zhanqiao.jpg"),
+            ("CC BY-SA 4.0", by_sa + "4.0/"),
+        ),
+        "xian.webp": (
+            "9b55b9acb6572c947d046146acd2e63c66981595c47d0925898e0f5138109de7",
+            "西安钟楼夜景", "Liuxingy",
+            ("202403 西安钟楼夜景.jpg", commons + "202403_%E8%A5%BF%E5%AE%89%E9%92%9F%E6%A5%BC%E5%A4%9C%E6%99%AF.jpg"),
+            ("CC BY-SA 4.0", by_sa + "4.0/"),
+        ),
+    }
+
+    class CreditParser(HTMLParser):
+        # Keep each title, its following author text and its links in the same li.
+        tags = {"li", "strong", "a"}
+
+        def __init__(self):
+            super().__init__()
+            self.tree = TreeBuilder()
+            self.tree.start("credits", {})
+
+        def handle_starttag(self, tag, attrs):
+            if tag in self.tags:
+                self.tree.start(tag, dict(attrs))
+
+        def handle_endtag(self, tag):
+            if tag in self.tags:
+                self.tree.end(tag)
+
+        def handle_data(self, data):
+            self.tree.data(data)
+
+    parser = CreditParser()
+    parser.feed((static / "credits.html").read_text(encoding="utf-8"))
+    parser.close()
+    entries = parser.tree.end("credits").findall("li")
+    for filename, (digest, title, author, source, license_link) in photos.items():
+        assert sha256((static / filename).read_bytes()).hexdigest() == digest, filename
+        matches = [li for li in entries if li.findtext("strong", "").strip() == title]
+        assert len(matches) == 1, filename
+        entry = matches[0]
+        byline = entry.find("strong").tail or ""
+        assert byline.strip().removeprefix("·").strip() == author, filename
+        links = {(a.text.strip(), a.get("href")) for a in entry.findall("a") if a.text}
+        assert source in links, filename
+        assert license_link in links, filename

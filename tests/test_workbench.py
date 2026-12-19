@@ -3,6 +3,7 @@
 Only the opt-in live browser cases use a QA-provided service. Injected events
 and sources cannot establish production model or upstream acceptance.
 """
+import hashlib
 import json
 import os
 import re
@@ -22,8 +23,10 @@ STATIC = Path(__file__).resolve().parents[1] / "src/travel_agent/web/static"
 WIDTHS = (375, 640, 641, 720, 768, 900, 901, 1199, 1200, 1440)
 IMPORTS = """
 import assert from 'node:assert/strict';
-import {Thread} from './session.js';
-import {board, details, publicLink, validTimeline} from './itinerary.js';
+import {Thread, WorkbenchThread} from './session.js';
+import {compose} from './planner.js';
+import {validTimeline} from './validation.js';
+import {board, details, publicLink} from './itinerary.js';
 import {readEvents, subscribe} from './stream.js';
 const noop = () => {};
 const frame = (r,seq,event,extra={}) => 'id: '+seq+'\\nevent: '+event+'\\ndata: '+
@@ -45,20 +48,36 @@ def js(source, data=None):
 
 def test_static_module_contract():
     html = (STATIC / "index.html").read_text()
-    app = (STATIC / "app.js").read_text()
+    app = "\n".join(file.read_text() for file in STATIC.glob("*.js"))
     ids = re.findall(r'\bid="(\w+)"', html)
     assert len(ids) == len(set(ids))
     assert set(re.findall(r"\bels\.(\w+)", app)) <= set(ids)
-    assert {"fieldDate", "fieldDays", "freeformInput", "landingUploadBtn", "detailPane"} <= set(ids)
+    assert {"historyView", "fieldPeople", "fieldDate", "fieldDays", "freeformInput", "landingUploadBtn", "detailPane"} <= set(ids)
     assert 'role="status"' in html and 'role="alert"' in html
     assert '<details id="trace">' in html
     assert 'min="3" max="20"' in html
-    assert 'type="module" src="/static/app.js"' in html
-    assert 'data-mobile-pane="chat"' in html
-    for pane, pressed in (("Chat", True), ("Board", False)):
-        tag = re.search(fr'<button [^>]*id="mobileShow{pane}Btn"[^>]*>', html).group()
+    # Avoid cached pre-redesign assets when the same static paths are served by a CDN.
+    def version(name):
+        return hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:10]
+
+    assert f'type="module" src="/static/app.js?v={version("app.js")}"' in html
+    assert f'href="/static/styles.css?v={version("styles.css")}"' in html
+    for module in ("session.js", "itinerary.js", "planner.js"):
+        assert f'from "./{module}?v={version(module)}"' in (STATIC / "app.js").read_text()
+    assert f'/static/lake.webp?v={version("lake.webp")}' in html
+    for photo in ("coast.webp", "hangzhou.webp", "nanjing.webp", "xian.webp"):
+        assert f'"{photo}?v={version(photo)}"' in (STATIC / "planner.js").read_text()
+    assert 'data-mobile-pane="board"' in html
+    for pane, pressed in (("talk", False), ("read", True)):
+        tag = re.search(fr'<button [^>]*id="{pane}Btn"[^>]*>', html).group()
         assert ("is-active" in tag) == pressed
         assert f'aria-pressed="{str(pressed).lower()}"' in tag
+    order = ["headline", "freeformInput", "conditionsToggle", "tripConditions", "landingSubmitBtn",
+             "inspirationTitle", "boardPane", "chatPane", "detailPane"]
+    indices = [html.index(f'id="{key}"') for key in order]
+    assert indices == sorted(indices)
+    assert "行序" in html and "mark.svg" in html and "lake.webp" in html
+    assert not (STATIC / "artwork.js").exists()
     for file in STATIC.glob("*.js"):
         assert not re.search("extractDayTimelines|research_agent|execute_tools", file.read_text())
 
@@ -757,6 +776,40 @@ assert.doesNotMatch(board(t), /21°C/);
 """, [year_end_result(), field, expected])
 
 
+@pytest.mark.parametrize("defect", ["object", "null_item", "empty_data", "duplicate_id", "wrong_summary"])
+def test_malformed_retry_is_terminal_and_preserves_last_result(defect):
+    js("""
+const [base, defect] = fixture;
+const t = new Thread("T1");
+t.result = base;
+t.draft = "继续修改";
+t.selectedDay = 2;
+t.scroll.board = {id:"day2-place1", offset:74};
+const before = structuredClone(base);
+const r = t.start("", 10, "w");
+const item = {...base.sources.items[0], status:"ok", error:null,
+  valid_date:"2026-12-31", data:{temperature_max_c:21}};
+const sources = {items:[item], failed_ids:[], conflicts:[], aggregate_status:"ok"};
+if (defect === "object") sources.items = {};
+if (defect === "null_item") sources.items = [null];
+if (defect === "empty_data") item.data = {};
+if (defect === "duplicate_id") sources.items.push(item);
+if (defect === "wrong_summary") sources.aggregate_status = "unavailable";
+const response = frame(r, 1, "done", {sources, base_result_version:"V1",
+  updated_evidence_id:"w", result_version:"V2"});
+await subscribe(t,r,noop,async()=>new Response(response));
+assert(r.terminal && !r.interrupted && !t.busy);
+assert.equal(r.code, "INVALID_RESPONSE");
+assert.equal(r.seq, 1);
+assert.equal(t.result, base);
+assert.deepEqual(t.result, before);
+assert.equal(t.selectedDay, 2);
+assert.equal(t.draft, "继续修改");
+assert.deepEqual(t.scroll.board, {id:"day2-place1", offset:74});
+await subscribe(t,r,noop,()=>assert.fail("a bad terminal frame must not be replayed"));
+""", [year_end_result(), defect])
+
+
 def test_retry_late_response_cannot_roll_back_success():
     js("""
 const t = new Thread("T1");
@@ -917,7 +970,7 @@ async def test_fastapi_stream_resume_and_retry(tmp_path):
     async with app.router.lifespan_context(app), httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://workbench"
     ) as client:
-        for asset in ["app", "session", "stream", "itinerary", "artwork", "markdown"]:
+        for asset in ["app", "session", "stream", "itinerary", "escape", "icons", "validation", "services", "planner"]:
             assert (await client.get(f"/static/{asset}.js")).status_code == 200
         url = "/api/chat/stream"
         ids = {"thread_id": "t1", "run_id": "r1"}
@@ -1016,10 +1069,10 @@ assert.doesNotMatch(drawer.slice(drawer.indexOf('data-evidence-id=')), /最高 (
 
 
 async def switch_back(page, thread_id):
-    await page.click("#openDrawerBtn")
+    await page.click("#sessionsBtn")
     await page.click(f'[data-select-thread="{thread_id}"]')
     assert await page.get_attribute("#studioView", "data-thread-id") == thread_id
-    assert not await page.is_visible("#settingsDrawer")
+    assert not await page.is_visible("#historyView")
 
 
 async def submit_turn(page, selector, message):
@@ -1067,7 +1120,7 @@ async def test_live_workbench(width):
             await submit_turn(page, "#followupInput", turn)
             assert await page.get_attribute("#studioView", "data-thread-id") == thread_id
             if width <= 900:
-                await page.click("#mobileShowBoardBtn")
+                await page.click("#readBtn")
             assert await page.locator("#boardContent [data-day]:visible").count() == 3
             title = await page.inner_text("#boardContent h2")
             assert "上海" in title and "杭州" in title
@@ -1080,11 +1133,11 @@ async def test_live_workbench(width):
             assert await page.evaluate("document.activeElement.id") == "detailsBtn"
             assert not await page.is_visible("#detailPane")
             if width <= 900:
-                await page.click("#mobileShowChatBtn")
+                await page.click("#talkBtn")
         assert totals[0][0] == totals[1][0] and totals[1][1] < totals[0][1]
         await page.fill("#followupInput", "保留第二天的安排")
         if width <= 900:
-            await page.click("#mobileShowBoardBtn")
+            await page.click("#readBtn")
         version = await page.get_attribute("#studioView", "data-result-version")
         await page.click("#newTripBtn")
         await submit_turn(page, "#freeformInput", "青岛有哪些景点")
@@ -1093,7 +1146,7 @@ async def test_live_workbench(width):
         assert await page.get_attribute("#studioView", "data-result-version") == version
         assert await page.is_visible('[data-select-day="2"][aria-selected="true"]')
         if width <= 900:
-            await page.click("#mobileShowChatBtn")
+            await page.click("#talkBtn")
         assert await page.input_value("#followupInput") == "保留第二天的安排"
         assert errors == []
         await browser.close()
@@ -1115,8 +1168,9 @@ async def check_panes(page, width, pane, *, expanded=False, settings=False):
                 const panel = document.getElementById(name + 'Pane');
                 const button = root.querySelector('[aria-controls="' + panel.id + '"]');
                 const selected = name === pane;
-                const visible = width > 900 || selected;
-                return !!panel.clientWidth === visible && panel.inert === (!visible || dialog || settings) &&
+                const accessible = width > 900 || selected;
+                const visible = name === 'board' || accessible;
+                return !!panel.clientWidth === visible && panel.inert === (!accessible || dialog || settings) &&
                     button.classList.contains('is-active') === selected &&
                     button.getAttribute('aria-pressed') === String(selected);
             });
@@ -1143,7 +1197,7 @@ async def measure_layout(page, width, phase):
         await page.locator("#closeDetailsBtn").click(trial=True)
         if width >= 1200:
             assert chat["width"] > 0 and board["width"] > 0
-            assert chat["right"] <= board["left"] < board["right"] <= detail["left"] < detail["right"] <= width
+            assert board["right"] <= chat["left"] < chat["right"] <= detail["left"] < detail["right"] <= width
             await page.locator("#followupInput").click(trial=True)
             await page.locator("#detailsBtn").click(trial=True)
     elif width > 900:
@@ -1207,7 +1261,13 @@ async def test_browser_workbench(tmp_path):
             assert await page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
             assert not await page.is_visible("#fieldDest")
             assert await page.get_attribute("#conditionsToggle", "aria-expanded") == "false"
-            assert await page.inner_text(".hero-title") == "下一站，想去哪儿？"
+            assert await page.inner_text("#headline") == "下一站，想去哪儿？"
+            assert await page.evaluate("""async () => {
+                const images = [...document.querySelectorAll('#landingView img')];
+                await Promise.all(images.map(image => image.decode()));
+                return images.length === 5 && images.every(image =>
+                    image.currentSrc.startsWith(location.origin + '/static/') && image.naturalWidth >= 800);
+            }""")
             assert await page.evaluate("""() => ['brandHomeBtn','freeformInput','landingSubmitBtn'].every(id => {
                 const r = document.getElementById(id).getBoundingClientRect();
                 return r.height > 0 && r.top >= 0 && r.bottom <= innerHeight;
@@ -1242,16 +1302,19 @@ async def test_browser_workbench(tmp_path):
             await page.fill("#freeformInput", "杭州")
             await page.press("#freeformInput", "Enter")
             if width == 375:
-                await page.click("#chatFeedback [data-resume]")
+                await page.click("#boardFeedback [data-resume]")
                 assert payloads[1] == {k: payloads[0][k] for k in ("thread_id", "run_id")} | {"after_seq": 1}
             await page.wait_for_selector('[data-state="partial"]')
             thread_id = await page.get_attribute("#studioView", "data-thread-id")
-            await check_panes(page, width, "chat")
+            await check_panes(page, width, "board")
             await measure_layout(page, width, "initial")
             original_version = await page.get_attribute("#studioView", "data-result-version")
+            if width <= 900:
+                await page.click("#talkBtn")
+                await check_panes(page, width, "chat")
             await page.fill("#followupInput", "预算再低一点")
             if width <= 900:
-                await page.click("#mobileShowBoardBtn")
+                await page.click("#readBtn")
                 assert not await page.is_visible("#chatPane")
             await page.press('[data-select-day="1"]', "ArrowRight")
             assert await page.is_visible('[data-select-day="2"][aria-selected="true"]')
@@ -1273,9 +1336,9 @@ async def test_browser_workbench(tmp_path):
             await link.evaluate("el => el.scrollIntoView({block:'center'})")
             before = await link.evaluate(offset)
             if width == 375:
-                await page.click("#mobileShowChatBtn")
+                await page.click("#talkBtn")
                 await check_panes(page, width, "chat")
-                await page.click("#mobileShowBoardBtn")
+                await page.click("#readBtn")
                 await check_panes(page, width, "board")
                 assert await link.evaluate(offset) == pytest.approx(before, abs=1)
                 await link.focus()
@@ -1334,7 +1397,7 @@ async def test_browser_workbench(tmp_path):
             assert await page.input_value("#followupInput") == ""
             assert await link.get_attribute("data-source-status") == "error"
             if width <= 900:
-                await page.click("#mobileShowBoardBtn")
+                await page.click("#readBtn")
             for source in ("A", "B"):
                 summary = await page.inner_text(f'[data-source="{source}"]')
                 assert "最高待确认" in summary and "最低 6°C" in summary
@@ -1357,7 +1420,7 @@ async def test_browser_workbench(tmp_path):
             assert await link.get_attribute("data-source-status") == "ok"
             assert await link.evaluate(offset) == pytest.approx(before, abs=1)
             if width <= 900:
-                await page.click("#mobileShowChatBtn")
+                await page.click("#talkBtn")
             assert await page.input_value("#followupInput") == "预算再低一点"
             await page.evaluate("window.dispatchEvent(new Event('beforeprint'))")
             assert await page.locator("#boardScroll [data-evidence-id]").count() == 2
@@ -1371,7 +1434,8 @@ async def test_browser_workbench(tmp_path):
             await page.emulate_media(media="screen")
             await page.evaluate("window.dispatchEvent(new Event('afterprint'))")
             await check_panes(page, width, "chat" if width <= 900 else "board")
-            assert await page.is_visible('[data-select-day="2"][aria-selected="true"]') == (width > 900)
+            assert await page.is_visible('[data-select-day="2"][aria-selected="true"]')
+            assert await page.locator("#boardPane").evaluate("el => el.inert") == (width <= 900)
             assert await page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
         assert errors == []
         assert messages == ["杭州", "青岛"] * len(WIDTHS)
@@ -1848,6 +1912,8 @@ async def test_browser_delayed_followup_refreshes_open_source(width, scenario):
         await page.route("**/*", route_request)
         await page.goto("http://localhost/")
         await submit_turn(page, "#freeformInput", "杭州南京两日游")
+        if width <= 900:
+            await page.click("#talkBtn")
         followup = page.locator("#followupInput")
         await followup.fill("改成杭州三日游" if scenario == "removed" else "压缩预算")
         await followup.press("Enter")
@@ -1856,7 +1922,7 @@ async def test_browser_delayed_followup_refreshes_open_source(width, scenario):
             assert requests[0]["thread_id"] == requests[1]["thread_id"]
             assert requests[0]["run_id"] != requests[1]["run_id"]
             if width <= 900:
-                await page.click("#mobileShowBoardBtn")
+                await page.click("#readBtn")
             await page.click('[data-select-day="2"]')
             # Open the second occurrence of w, not the day-level link.
             source = page.locator('[data-day="2"] .timeline-slot [data-source="w"]')
@@ -1915,11 +1981,13 @@ async def test_browser_settings_return_to_detail(width):
         await page.route("**/*", route_request)
         await page.goto("http://localhost/")
         await submit_turn(page, "#freeformInput", "杭州")
+        if width <= 900:
+            await page.click("#talkBtn")
         await page.fill("#followupInput", "压缩预算")
         await page.press("#followupInput", "Enter")
         await page.wait_for_selector('[data-state="unconfigured"]')
         if width <= 900:
-            await page.click("#mobileShowBoardBtn")
+            await page.click("#readBtn")
         await page.click('[data-select-day="2"]')
         source = page.locator('[data-day="2"] .timeline-slot [data-source="w"]')
         await source.evaluate("el => el.scrollIntoView({block:'center'})")
@@ -1966,7 +2034,8 @@ async def test_browser_settings_return_to_detail(width):
 
 
 @pytest.mark.parametrize("switch_thread", [False, True], ids=["current", "other"])
-async def test_browser_delayed_reset_with_settings_open(switch_thread):
+@pytest.mark.parametrize("open_settings", [False, True], ids=["history", "settings"])
+async def test_browser_delayed_reset_with_settings_open(switch_thread, open_settings):
     """A pending reset may finish while the user is browsing history again."""
     import asyncio
     from urllib.parse import urlsplit
@@ -2000,45 +2069,63 @@ async def test_browser_delayed_reset_with_settings_open(switch_thread):
         await submit_turn(page, "#freeformInput", "杭州")
         view = page.locator("#studioView")
         original = await view.get_attribute("data-thread-id")
-        await page.click("#mobileShowBoardBtn")
+        await page.click("#readBtn")
         await check_panes(page, 375, "board")
-        await page.click("#openDrawerBtn")
-        page.once("dialog", lambda dialog: dialog.accept())
+        await page.click("#sessionsBtn")
         await page.click("#resetThreadBtn")
+        assert await page.is_visible("#confirmReset")
+        await page.click('#confirmReset button[value="reset"]')
         await asyncio.wait_for(pending.wait(), 5)
         assert resets == [{"thread_id": original}]
-        assert not await page.is_visible("#settingsDrawer")
+        assert not await page.is_visible("#historyView")
 
         if switch_thread:
             await page.click("#newTripBtn")
             await submit_turn(page, "#freeformInput", "青岛")
+            await page.click("#talkBtn")
             await page.fill("#followupInput", "看海")
-            await page.click("#mobileShowBoardBtn")
+            await page.click("#readBtn")
         current = await view.get_attribute("data-thread-id")
         assert (current != original) == switch_thread
         messages = await page.text_content("#chatMessages")
-        await page.click("#openDrawerBtn")
+        await page.click("#sessionsBtn")
         await check_panes(page, 375, "board", settings=True)
         history = page.locator(f'[data-select-thread="{original}"]')
         await history.focus()
-        release.set()
+        pane = "board" if switch_thread else "chat"
+        if open_settings:
+            await page.keyboard.press("Escape")
+            await page.click("#openDrawerBtn")
+            await page.focus("#maxStepsSlider")
+            async with page.expect_response("**/api/threads/reset"):
+                release.set()
+            await check_panes(page, 375, pane, settings=True)
+            await playwright.expect(page.locator("#maxStepsSlider")).to_be_focused()
+            assert await page.get_attribute("#openDrawerBtn", "aria-expanded") == "true"
+            await page.keyboard.press("Escape")
+            await playwright.expect(page.locator("#openDrawerBtn")).to_be_focused()
+            assert not await page.is_visible("#settingsDrawer")
+            assert await page.get_attribute("#openDrawerBtn", "aria-expanded") == "false"
+            await page.click("#sessionsBtn")
+            await history.focus()
+        else:
+            release.set()
         await playwright.expect(history).to_have_text("新行程")
         await playwright.expect(history).to_be_focused()
-        pane = "board" if switch_thread else "chat"
         await check_panes(page, 375, pane, settings=True)
-        assert await page.get_attribute("#openDrawerBtn", "aria-expanded") == "true"
+        assert await page.get_attribute("#sessionsBtn", "aria-expanded") == "true"
         assert await page.is_enabled("#resetThreadBtn")
         await page.keyboard.press("Escape")
-        await playwright.expect(page.locator("#openDrawerBtn")).to_be_focused()
-        assert not await page.is_visible("#settingsDrawer")
-        assert await page.get_attribute("#openDrawerBtn", "aria-expanded") == "false"
+        await playwright.expect(page.locator("#sessionsBtn")).to_be_focused()
+        assert not await page.is_visible("#historyView")
+        assert await page.get_attribute("#sessionsBtn", "aria-expanded") == "false"
         await check_panes(page, 375, pane)
         assert await view.get_attribute("data-thread-id") == current
         assert await view.get_attribute("data-result-version") == ("R2" if switch_thread else "")
         assert await page.text_content("#chatMessages") == (messages if switch_thread else "")
         if switch_thread:
             await page.click('[data-select-day="2"]')
-            await page.click("#mobileShowChatBtn")
+        await page.click("#talkBtn")
         assert await page.input_value("#followupInput") == ("看海" if switch_thread else "")
         await page.click("#followupInput")
         await page.keyboard.type("1500")
@@ -2143,6 +2230,7 @@ async def test_browser_input_recovery_and_delayed_turn():
         await page.wait_for_selector('[data-result-version="R1"]')
         assert len(requests) == 1
         assert requests[0]["message"] == "2027-05-01，从上海出发去杭州旅游，玩 3 天，预算 1500 元，偏好：深度人文。补充说明：西湖"
+        await page.click("#talkBtn")
         await compose("#followupInput", "压缩预算")
         assert len(requests) == 1
         await page.press("#followupInput", "Enter")
@@ -2158,6 +2246,7 @@ async def test_browser_input_recovery_and_delayed_turn():
         await page.click("#followupSendBtn")
         await page.wait_for_selector('[data-result-version="R3"]')
         assert requests[2]["thread_id"] == requests[0]["thread_id"]
+        await page.click("#talkBtn")
         await page.click('[data-refine-idx="0"]')
         await asyncio.wait_for(pending.wait(), 5)
         await page.click("#newTripBtn")
@@ -2178,7 +2267,7 @@ async def test_browser_input_recovery_and_delayed_turn():
         chat = await page.inner_text("#chatMessages")
         async def background_title():
             # Inactive threads refresh their history entry when the drawer opens.
-            await page.click("#openDrawerBtn")
+            await page.click("#sessionsBtn")
             title = await page.inner_text(f'[data-select-thread="{requests[0]["thread_id"]}"]')
             await page.keyboard.press("Escape")
             return title
@@ -2208,4 +2297,163 @@ async def test_browser_input_recovery_and_delayed_turn():
         await switch_back(page, requests[0]["thread_id"])
         assert await page.get_attribute("#studioView", "data-result-version") == "R4"
         assert len(requests) == 5
+        await browser.close()
+
+
+def test_xingxu_planner_and_verified_turns():
+    updated = hangzhou_result(1500)
+    updated["itinerary"]["days"][1]["activities"][0].update(
+        title="乘车到龙井村喝茶，减少步行", time="10:00", place="龙井村", estimated_cost=60,
+    )
+    updated["itinerary"]["days"][1]["transport"] = [
+        dict(title="公交直达", departure_time="09:00", arrival_time="09:45")
+    ]
+    js("""
+const form = {text:'  ', origin:'', destination:'', date:'', days:'', budget:'', people:'', prefs:[]};
+const t = new WorkbenchThread('T1');
+assert.equal(compose(form), '');
+assert.equal(t.start(compose(form), 10), null);
+assert.equal(t.messages.length, 0);
+assert.equal(compose({...form,people:'2'}), '2 人同行');
+assert.equal(compose({...form,origin:'上海',destination:'杭州',date:'2027-05-01',
+  days:'3',budget:'1500',people:'2',prefs:['深度人文'],text:'  西湖  '}),
+  '2027-05-01，从上海出发去杭州旅游，玩 3 天，预算 1500 元，2 人同行，偏好：深度人文。补充说明：西湖');
+const plan='上海出发，杭州三日游，预算1500元';
+const r=t.start(compose({...form,text:plan}),10);
+const stage=frame(r,1,'stage',{label:'解析需求'});
+await subscribe(t,r,noop,async()=>new Response(stage+stage+
+  frame(r,2,'planner',{run_id:'foreign'})+frame(r,2,'planner')+
+  frame(r,3,'done',{...fixture[0], result_version:'V1'})));
+assert.deepEqual(r.log.map(entry=>entry.seq),[1,2]);
+assert.match(board(t),/上海 → 杭州.*1,500.*游览西湖.*龙井村喝茶.*漫步运河/s);
+const follow=t.start('第二天减少步行',10);
+assert.equal(follow.input.thread_id,'T1');
+assert.notEqual(r.input.run_id,follow.input.run_id);
+await subscribe(t,follow,noop,async()=>new Response(
+  frame(follow,1,'tool_start',{tools:[{name:'route'}]})+
+  frame(follow,2,'tool_result',{traces:[{tool:'route'}]})+
+  frame(follow,3,'cards',{cards:{transport:[]}})+
+  frame(follow,4,'done',{...fixture[1],result_version:'V2'})));
+assert.equal(t.state,'ready');
+assert.deepEqual(follow.log.map(entry=>entry.event),['tool_start','tool_result','cards']);
+assert.equal(t.messages.length,4);
+assert.equal(t.messages[0].text,plan);
+assert.equal(t.messages[2].text,'第二天减少步行');
+assert.match(board(t),/data-day="2".*09:00.*公交直达.*10:00.*减少步行.*CNY 60.*data-day="3"/s);
+assert.equal(t.result.result_version,'V2');
+""", [hangzhou_result(1500), updated])
+
+
+def test_rejected_done_and_expiry_preserve_verified_reader():
+    js("""
+const t=new WorkbenchThread('T1');
+t.result=fixture;
+t.selectedDay=2;
+const prior=board(t);
+for(const mutate of [
+  x=>delete x.itinerary.days[1].date,
+  x=>x.itinerary.days.forEach(day=>day.city='广州'),
+  x=>x.itinerary.budget.estimated_total=-1,
+  x=>x.itinerary.days[0].evidence_ids=['unknown'],
+]){
+  const data=structuredClone(fixture);
+  mutate(data);
+  const r=t.start('新的安排',10);
+  await subscribe(t,r,noop,async()=>new Response(frame(r,1,'stage')+
+    frame(r,2,'done',{...data,run_id:r.input.run_id,result_version:'bad'})));
+  assert.equal(r.code,'INVALID_ITINERARY');
+  assert.equal(t.draft,'新的安排');
+  assert.equal(t.result,fixture);
+  assert.equal(board(t),prior);
+}
+const r=t.start('第二天减少步行',10);
+await subscribe(t,r,noop,async()=>new Response(frame(r,1,'stage')+frame(r,2,'planner',{seq:null})));
+assert.equal(t.state,'interrupted');
+assert.equal(r.seq,1);
+await subscribe(t,r,noop,async(_,opts)=>{
+  assert.deepEqual(JSON.parse(opts.body),{thread_id:'T1',run_id:r.input.run_id,after_seq:1});
+  return new Response('',{status:410});
+});
+assert.equal(r.code,'RUN_EXPIRED');
+assert.equal(t.result,fixture);
+assert.equal(t.draft,'第二天减少步行');
+await subscribe(t,r,noop,()=>assert.fail('expired task resumed'));
+assert.notEqual(t.start(t.draft,10).input.run_id,r.input.run_id);
+""", year_end_result())
+
+
+@pytest.mark.parametrize("width", [375, 1440])
+async def test_browser_xingxu_validation_and_walking_adjustment(width):
+    from urllib.parse import urlsplit
+
+    playwright = pytest.importorskip("playwright.async_api", reason="Browser host requires Playwright")
+    requests = []
+
+    async def serve(route):
+        path = urlsplit(route.request.url).path
+        if path != "/api/chat/stream":
+            return await serve_workbench_page(route, path)
+        body = route.request.post_data_json
+        requests.append(body)
+        result = hangzhou_result(1500)
+        if len(requests) == 2:
+            result["itinerary"]["days"][1]["activities"][0]["title"] = "改乘公交，减少步行"
+        result.update(thread_id=body["thread_id"], run_id=body["run_id"], seq=1,
+                      result_version=f"v{len(requests)}")
+        await route.fulfill(content_type="text/event-stream",
+                            body=f"id: 1\nevent: done\ndata: {json.dumps(result)}\n\n")
+
+    async with playwright.async_playwright() as pw:
+        browser = await pw.chromium.launch()
+        page = await browser.new_page(viewport={"width": width, "height": 812}, reduced_motion="reduce")
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        await page.route("**/*", serve)
+        await page.goto("http://localhost/")
+        await page.click("#landingSubmitBtn")
+        await playwright.expect(page.locator("#inputHint")).to_contain_text("请填写旅行条件")
+        await page.fill("#freeformInput", "   ")
+        await page.press("#freeformInput", "Enter")
+        await playwright.expect(page.locator("#freeformInput")).to_be_focused()
+        assert not requests and await page.is_visible("#inputHint")
+        await page.click("#openDrawerBtn")
+        choice = page.locator('[data-default="亲子慢游"]')
+        await choice.click()
+        assert await choice.get_attribute("aria-pressed") == "true"
+        await playwright.expect(page.locator("#saved")).to_contain_text("已保存")
+        inherited = page.locator('[data-pref="亲子慢游"]')
+        assert await inherited.get_attribute("aria-pressed") == "true"
+        await choice.click()
+        assert await choice.get_attribute("aria-pressed") == "false"
+        assert await inherited.get_attribute("aria-pressed") == "false"
+        await page.keyboard.press("Escape")
+        await page.click("#sessionsBtn")
+        assert "暂无行程" in await page.inner_text("#threadList")
+        await page.keyboard.press("Escape")
+        await playwright.expect(page.locator("#sessionsBtn")).to_be_focused()
+        await page.click("#conditionsToggle")
+        await page.fill("#fieldPeople", "2")
+        await page.click("#conditionsToggle")
+        assert "2 人" in await page.inner_text("#conditionSummary")
+        plan = "上海出发，杭州三日游，预算1500元"
+        await submit_turn(page, "#freeformInput", plan)
+        assert requests[0]["message"] == "2 人同行。补充说明：" + plan
+        assert await page.locator("[data-day]:visible").count() == 3
+        await page.click('[data-select-day="2"]')
+        if width == 375:
+            await page.click("#talkBtn")
+            assert await page.locator("#chatPane").evaluate(
+                "el => Math.abs(el.getBoundingClientRect().bottom - innerHeight) < 1")
+        else:
+            await page.click("#closeChat")
+            assert not await page.is_visible("#chatPane")
+            await page.press("#toggleChat", "Enter")
+        await submit_turn(page, "#followupInput", "第二天减少步行")
+        assert requests[1]["message"] == "第二天减少步行"
+        assert requests[1]["thread_id"] == requests[0]["thread_id"]
+        assert requests[1]["run_id"] != requests[0]["run_id"]
+        assert "减少步行" in await page.inner_text('[data-day="2"]')
+        assert plan in await page.text_content("#chatMessages")
+        assert not errors
         await browser.close()

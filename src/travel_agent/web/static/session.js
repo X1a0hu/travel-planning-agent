@@ -1,3 +1,5 @@
+import { categories, validTimeline } from "./validation.js";
+
 export function makeId() {
   return globalThis.crypto?.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join("-");
 }
@@ -8,10 +10,6 @@ const progressLabels = {
 };
 const transient = new Set(["TIMEOUT", "NETWORK_ERROR", "RATE_LIMITED", "UNAVAILABLE"]);
 const expired = new Set(["RESULT_EXPIRED", "RUN_EXPIRED", "STALE_RESULT", "THREAD_RESET"]);
-export const categories = {
-  weather: "天气", transport: "交通", accommodation: "住宿", destination: "目的地",
-  search: "搜索", knowledge: "攻略", calendar: "日历",
-};
 
 function sameSource(a, b) {
   return a && b && b.status === "ok" && b.data != null && !b.error && b.target &&
@@ -27,7 +25,8 @@ export class Thread {
     this.id = id;
     this.generation = generation;
     this.title = "新行程";
-    this.pane = "chat";
+    this.pane = "board";
+    this.chatCollapsed = false;
     this.draft = "";
     this.selectedDay = 1;
     this.expanded = new Set();
@@ -116,7 +115,8 @@ export class Thread {
     } else if (Object.hasOwn(progressLabels, event)) {
       run.status = data.label || progressLabels[event];
       run.log.push({ event, seq: data.seq, label: run.status, step: data.step,
-        tools: data.tools?.map(tool => tool.name), warning: data.r1_warning });
+        tools: data.tools?.map(tool => tool.name) ?? data.traces?.map(trace => trace.tool),
+        cards: data.cards && Object.keys(data.cards).length, warning: data.r1_warning });
     } else {
       throw Error("未知事件");
     }
@@ -136,7 +136,8 @@ export class Thread {
       this.fail(run, { code: "STALE_RESULT", error: "行程版本已变化，保留当前结果。" });
       return;
     }
-    const replacement = data.sources?.items?.find(item => item.evidence_id === eid);
+    const incoming = data.sources?.items;
+    const replacement = Array.isArray(incoming) && incoming.find(item => item?.evidence_id === eid);
     const prior = base.sources.items.find(item => item.evidence_id === eid);
     if (!sameSource(prior, replacement) || !Array.isArray(data.sources.conflicts) ||
         !Array.isArray(data.sources.failed_ids) || data.sources.failed_ids.includes(eid)) {
@@ -144,23 +145,29 @@ export class Thread {
       return;
     }
     const items = base.sources.items.map(item => item === prior ? replacement : item);
-    this.result = { ...base, run_id: data.run_id, result_version: data.result_version,
+    const candidate = { ...base, run_id: data.run_id, result_version: data.result_version,
       final_answer: data.final_answer ?? base.final_answer, cards: data.cards ?? base.cards,
       sources: { ...data.sources, items } };
+    if (incoming.filter(item => item?.evidence_id === eid).length !== 1 ||
+        (base.query_mode && !validTimeline(candidate))) {
+      this.fail(run, { code: "INVALID_RESPONSE", error: "来源内容无效，保留原结果。" });
+      return;
+    }
+    this.result = candidate;
   }
 
   fail(run, data, httpStatus) {
     if (this.run !== run || run.terminal || run.generation !== this.generation) return;
     run.terminal = true;
-    run.code = data.code || (httpStatus === 503 ? "MODEL_NOT_CONFIGURED" : "REQUEST_FAILED");
+    run.code = httpStatus === 410 && !run.input.retry_source ? "RUN_EXPIRED" :
+      data.code || (httpStatus === 503 ? "MODEL_NOT_CONFIGURED" : "REQUEST_FAILED");
     run.status = typeof data.detail === "string" ? data.detail : data.error || "请求失败，请检查输入。";
     if (run.code === "MODEL_NOT_CONFIGURED") {
       run.status = "模型尚未配置。请打开设置，重载配置后再发送。";
     } else if (run.code === "RUN_EXPIRED") {
       run.status = "任务已过期，无法恢复。请在对话中重新发送需求。";
     }
-    if (!run.input.retry_source && !this.draft &&
-        ["MODEL_NOT_CONFIGURED", "RUN_EXPIRED"].includes(run.code)) this.draft = run.draft;
+    if (!run.input.retry_source && !this.draft) this.draft = run.draft;
     const retry = run.input.retry_source;
     if (expired.has(run.code) && (!retry || this.result?.result_version === retry.base_result_version)) {
       this.expired = true;
@@ -180,5 +187,16 @@ export class Thread {
       this.run.terminal = true;
     }
     return true;
+  }
+}
+
+export class WorkbenchThread extends Thread {
+  accept(run, event, data, id) {
+    if (event === "done" && !run.input.retry_source && !validTimeline(data)) {
+      return super.accept(run, "error", {
+        ...data, code: "INVALID_ITINERARY", error: "行程结构无效，已保留原有内容。",
+      }, id);
+    }
+    return super.accept(run, event, data, id);
   }
 }
