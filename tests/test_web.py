@@ -1,7 +1,9 @@
+import asyncio
 import json
 from datetime import date, timedelta
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, ToolMessage
@@ -19,6 +21,7 @@ from travel_agent.web.cards import (
     parse_train_card,
     parse_weather_card,
 )
+from travel_agent.web.runs import ChatStreamRequest
 
 
 class _FakeStreamChat:
@@ -253,6 +256,7 @@ def test_status_upload_reset_and_unconfigured_guard(tmp_path):
     with TestClient(app) as client:
         st = client.get("/api/status").json()
         assert st["ready"] is False
+        assert type(st["active_runs"]) is int and st["active_runs"] == 0
         assert st["mcp"]["connected_servers"] == 1
 
         blocked = client.post("/api/chat/stream", json={"message": "去南京玩"})
@@ -270,6 +274,54 @@ def test_status_upload_reset_and_unconfigured_guard(tmp_path):
 
         reset = client.post("/api/threads/reset", json={"thread_id": "t-1"})
         assert reset.status_code == 200 and reset.json()["ok"] is True
+
+
+async def test_status_counts_active_runs_after_disconnect_until_done_or_error(tmp_path):
+    gates = {thread: asyncio.Event() for thread in ("first", "failing", "third")}
+
+    async def stream(graph, message, *, thread_id, max_research_steps):
+        yield "stage", {"stage": "planner"}
+        await gates[thread_id].wait()
+        if thread_id == "failing":
+            raise RuntimeError("planning failed")
+        yield "done", {"query_mode": "simple", "trip_request": {}, "final_answer": "南京"}
+
+    runtime = _make_runtime(tmp_path)
+    runtime.event_stream = stream
+    app = create_app(runtime)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client, asyncio.timeout(10):
+        original = runtime.get_status_payload()
+
+        async def check_status(expected):
+            response = await client.get("/api/status")
+            assert response.status_code == 200
+            payload = response.json()
+            assert type(payload["active_runs"]) is int
+            assert payload == {**original, "active_runs": expected}
+
+        await check_status(0)
+        runs = {}
+        for count, thread in enumerate(gates, 1):
+            subscription = await runtime.registry.open(ChatStreamRequest(
+                thread_id=thread, run_id=f"run-{thread}", message="去南京玩",
+            ))
+            assert b"event: stage" in await anext(subscription)
+            runs[thread] = runtime.registry.active[thread]
+            await check_status(count)
+            await subscription.aclose()
+            await check_status(count)
+
+        await asyncio.gather(check_status(3), check_status(3))
+        assert runtime.registry.active == runs
+        assert all(not run.task.done() and run.seq == 1 for run in runs.values())
+
+        for thread, terminal, remaining in (("third", "done", 2), ("failing", "error", 1), ("first", "done", 0)):
+            gates[thread].set()
+            await runs[thread].task
+            assert runs[thread].terminal == terminal
+            await check_status(remaining)
 
 
 def test_chat_sse_stream_emits_live_cards_and_done(tmp_path, monkeypatch):

@@ -286,7 +286,10 @@ def create_app(runtime: Optional[AppRuntime] = None) -> FastAPI:
         gen = rt.acquire()
         try:
             kb = await asyncio.to_thread(gen.rag.get_stats)
-            return rt._status(gen, kb)
+            payload = rt._status(gen, kb)
+            async with rt.registry.lock:
+                payload["active_runs"] = len(rt.registry.active)
+            return payload
         finally:
             rt.release(gen)
 
