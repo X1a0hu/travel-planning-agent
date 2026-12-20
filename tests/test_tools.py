@@ -5,6 +5,7 @@ import sys
 import uuid
 from datetime import date
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -13,7 +14,8 @@ from langchain_core.embeddings import DeterministicFakeEmbedding
 
 from travel_agent.config import Settings
 from travel_agent.tools import MCPManager, TravelRAG, resolve_airport_code
-from travel_agent.tools.rag import generate_doc_id
+from travel_agent.tools.policy import SourceFailure, bounded
+from travel_agent.tools.rag import SearchText, generate_doc_id
 from travel_agent.tools.travel_tools import (
     build_travel_tools,
     extract_location_from_geo_result,
@@ -233,6 +235,237 @@ async def test_bundled_local_city_guides(tmp_path, city):
     result = await rag.search(f"{city} 交通 住宿 美食")
     assert f"# {city}旅游攻略" in result and result.count("来源:") == 1
     assert all(section in result for section in ("景点与预约", "地道美食", "市内交通", "住宿片区"))
+
+
+def offline_rag(tmp_path, **options):
+    settings = Settings(embedding_model="", _env_file=None, **options)
+    return TravelRAG(tmp_path / "db", tmp_path, settings)
+
+
+@pytest.mark.parametrize("upload", [False, True])
+async def test_rag_indexes_sections_before_splitting_and_reopens(tmp_path, upload):
+    settings = Settings(openai_api_key="offline", rag_chunk_size=45, rag_chunk_overlap=0, _env_file=None)
+    guides = tmp_path / "guides"
+    guides.mkdir()
+    content = ("# 上海旅游攻略\n" + "从南京来上海。\n" * 8 + "南京路步行街看夜景。\n---\n"
+               "# 南京旅游攻略\n" + "游览明城墙。\n" * 8 + "南京博物院须实名预约。")
+    path = guides / "两地.md"
+    rag = TravelRAG(tmp_path / "db", guides, settings)
+    rag._embeddings = DeterministicFakeEmbedding(size=8)
+    if upload:
+        entry = (path.name, content.encode())
+        assert rag.ingest_uploaded_files([entry])["chunks"] > 2
+        assert rag.ingest_uploaded_files([entry])["chunks"] == 0
+    else:
+        path.write_text(content, encoding="utf8")
+        assert rag.build_knowledge_base() > 2
+        assert rag.build_knowledge_base() == 0
+
+    data = rag._vector_store.get(include=["metadatas", "documents"])
+    assert {meta["city"] for meta in data["metadatas"]} == {"上海", "南京"}
+    for meta, chunk in zip(data["metadatas"], data["documents"]):
+        assert meta["source"] == (path.name if upload else str(path))
+        assert meta["title"] == f"{meta['city']}旅游攻略"
+        if meta["city"] == "南京":
+            assert "步行街" not in chunk and "上海" not in chunk
+        else:
+            assert "博物院" not in chunk and "明城墙" not in chunk
+
+    reopened = TravelRAG(tmp_path / "db", tmp_path / "empty", settings)
+    reopened._embeddings = DeterministicFakeEmbedding(size=8)
+    for query, title, detail, excluded in [
+        ("上海南京路步行街", "上海旅游攻略", "看夜景", "实名预约"),
+        ("南京博物院怎么预约", "南京旅游攻略", "实名预约", "步行街"),
+    ]:
+        result = await reopened.search(query, k=len(data["documents"]))
+        assert result.hits == 1 and detail in result and excluded not in result
+        assert path.name in result and title in result
+    if upload:
+        rag._vector_store = Mock()
+        rag._vector_store.similarity_search.side_effect = ConnectionError()
+        assert "实名预约" in await rag.search("南京博物院怎么预约")
+
+
+async def test_rag_legacy_mixed_vector_without_section_metadata(tmp_path):
+    from langchain_chroma import Chroma
+
+    settings = Settings(openai_api_key="offline", _env_file=None)
+    rag = TravelRAG(tmp_path / "db", tmp_path / "empty", settings)
+    rag._embeddings = DeterministicFakeEmbedding(size=8)
+    legacy = Document(page_content="# 上海旅游攻略\n南京路步行街\n# 南京旅游攻略\n老门东夜游",
+                      metadata={"source": "旧版.txt"})
+    Chroma.from_documents([legacy], embedding=rag._embeddings, persist_directory=str(rag.persist_directory),
+                          collection_name=rag.COLLECTION_NAME, ids=[generate_doc_id(legacy)])
+    result = await rag.search("南京旅游攻略")
+    assert "来源: 旧版.txt" in result and "南京旅游攻略" in result and "老门东" in result
+    assert "上海" not in result and "步行街" not in result and result.hits == 1
+    assert rag.get_stats()["total_chunks"] == 1
+
+
+@pytest.mark.parametrize(("query", "detail"), [
+    ("南京景点", "玄武湖"), ("南京美食推荐", "盐水鸭"), ("南京交通", "换乘"),
+    ("南京住哪里", "民宿"), ("南京博物院怎么预约", "实名预约"), ("南京博物院怎么去", "明故宫"),
+])
+async def test_rag_city_and_intent_outrank_vector_order(tmp_path, query, detail):
+    rag = offline_rag(tmp_path)
+    rag._vector_store = Mock()
+    rag._vector_store.similarity_search.return_value = [
+        Document(page_content="# 上海旅游攻略\n从南京来上海，景点、美食、交通、住宿、预约一应俱全。"),
+        Document(page_content="# 南京旅游攻略\n南京博物院周边概览。", metadata={"source": "概览.md"}),
+        Document(page_content="新街口民宿可订房。", metadata={"source": "住店.md", "title": "住店建议", "city": "南京"}),
+    ]
+    (tmp_path / "指南.md").write_text(
+        "# 南京旅游攻略\n## 景点\n玄武湖公园。\n## 美食\n尝盐水鸭。\n"
+        "## 交通\n地铁换乘到明故宫可去南京博物院。\n## 预约\n南京博物院请提前实名预约。", encoding="utf8")
+    result = await rag.search(query)
+    assert detail in result.split("[2]")[0] and "上海" not in result
+    assert ("住店.md" if detail == "民宿" else "指南.md") in result.split("[2]")[0]
+
+
+async def test_rag_bundled_reservation_source_and_street(tmp_path):
+    rag = offline_rag(tmp_path)
+    rag.docs_directory = Path(__file__).resolve().parents[1] / "data" / "travel_docs"
+    rag._vector_store = Mock()
+    rag._vector_store.similarity_search.return_value = [Document(page_content="# 南京旅游攻略\n南京博物院预约须知。")]
+    first = (await rag.search("南京博物院怎么预约")).split("[2]")[0]
+    assert all(word in first for word in ("来源: sample_guides.txt", "南京旅游攻略", "南京博物院", "实名预约"))
+    assert "地道美食" not in first
+    street = await rag.search("上海南京路步行街")
+    assert "上海旅游攻略" in street and "南京路步行街" in street and "南京旅游攻略" not in street
+    assert "火锅" in await rag.search("成都吃什么")
+
+
+@pytest.mark.parametrize("separator", ["\n\n", ""])
+async def test_rag_summary_anchors_after_first_500_characters(tmp_path, separator):
+    guide = "# 杭州旅游攻略\n文首标记" + "无关介绍" * 240 + separator + "夜航取票口位于断桥东侧，请出示蓝色凭证。"
+    (tmp_path / "夜游.md").write_text(guide, encoding="utf8")
+    result = await offline_rag(tmp_path).search("杭州夜航取票口在哪")
+    assert all(word in result for word in ("夜航取票口", "蓝色凭证", "杭州旅游攻略", "来源: 夜游.md"))
+    assert "文首标记" not in result and len(result) < 550
+
+
+async def test_rag_long_vector_uses_title_and_late_intent_together(tmp_path):
+    rag = offline_rag(tmp_path)
+    rag._vector_store = Mock()
+    rag._vector_store.similarity_search.return_value = [Document(
+        page_content="南京博物院展厅概况。\n\n" + "背景资料" * 220 + "请通过官方渠道实名预约。",
+        metadata={"title": "南京博物院参观指南", "source": "参观说明.md"},
+    )]
+    result = await rag.search("南京博物院怎么预约")
+    assert all(word in result for word in ("参观说明.md", "南京博物院参观指南", "实名预约"))
+    assert "展厅概况" not in result
+
+
+@pytest.mark.parametrize("mode", ["no_embedding", "no_index", "error", "empty", "irrelevant"])
+async def test_rag_vector_fallback_modes(tmp_path, mode):
+    settings = Settings(embedding_model="" if mode == "no_embedding" else "offline", openai_api_key="offline",
+                        _env_file=None)
+    rag = TravelRAG(tmp_path / "db", tmp_path, settings)
+    (tmp_path / "本地.txt").write_text("# 南京旅游攻略\n南京博物院需实名预约。", encoding="utf8")
+    rag._get_embeddings = Mock(side_effect=AssertionError("unexpected embedding request"))
+    if mode == "no_embedding":
+        rag.persist_directory.mkdir()
+        (rag.persist_directory / "chroma.sqlite3").touch()
+    elif mode != "no_index":
+        rag._vector_store = Mock()
+        if mode == "error":
+            rag._vector_store.similarity_search.side_effect = ConnectionError()
+        else:
+            rag._vector_store.similarity_search.return_value = [] if mode == "empty" else [
+                Document(page_content="# 北京旅游攻略\n故宫博物院预约"),
+                Document(page_content="# 南京旅游攻略\n夫子庙小吃"),
+            ]
+    result = await rag.search("南京博物院怎么预约")
+    assert result.hits == 1 and "来源: 本地.txt" in result and "实名预约" in result
+    rag._get_embeddings.assert_not_called()
+    if mode in {"error", "empty", "irrelevant"}:
+        rag._vector_store.similarity_search.assert_called_once()
+
+
+async def test_rag_street_is_not_city_and_tool_reports_empty(tmp_path):
+    shanghai = "# 上海旅游攻略\n从南京出发，到南京路步行街购物。"
+    (tmp_path / "沪.md").write_text(shanghai, encoding="utf8")
+    rag = offline_rag(tmp_path)
+    rag._vector_store = Mock()
+    rag._vector_store.similarity_search.return_value = [Document(page_content=shanghai)]
+    query = "南京旅游攻略"
+    result = await rag.search(query)
+    assert isinstance(result, SearchText) and result.hits == 0 and "未找到" in result
+    assert not tool_result_ok(result) and "来源:" not in result
+    tool = next(tool for tool in build_travel_tools(Mock(), rag) if tool.name == "rag_search")
+    raw = await tool.ainvoke({"query": query})
+    assert not tool_result_ok(raw) and json.loads(raw)["code"] == "EMPTY_RESULT"
+
+
+async def test_rag_merge_deduplicates_before_configured_and_explicit_top_k(tmp_path):
+    rag = offline_rag(tmp_path, rag_search_k=2)
+    local = "# 南京旅游攻略\n南京博物院须实名预约。"
+    (tmp_path / "重复.md").write_text(local, encoding="utf8")
+    (tmp_path / "另一份.md").write_text("# 南京旅游攻略\n南京博物院可看特展。", encoding="utf8")
+    rag._vector_store = Mock()
+    rag._vector_store.similarity_search.return_value = [
+        Document(page_content="南京博物院预约放票时间见公告。", metadata={"source": "向量.txt", "city": "南京"}),
+        Document(page_content=local.replace("须", " 须 "), metadata={"source": "副本.txt"}),
+    ]
+    query = "南京博物院怎么预约"
+    default = await rag.search(query)
+    rag._vector_store.similarity_search.assert_called_once_with(query, k=2)
+    assert default.hits == default.count("来源:") == 2 and "特展" not in default
+    assert "放票时间" in default and default.count("实名预约") == 1
+    for limit in (1, 3, 8):
+        result = await rag.search(query, k=limit)
+        assert result.hits == result.count("来源:") == min(3, limit)
+        assert result.count("实名预约") == 1
+        assert ("特展" in result) == (limit > 2)
+
+
+async def test_rag_file_cache_reuses_and_invalidates_per_file(tmp_path, monkeypatch):
+    rag = offline_rag(tmp_path)
+    guide, added = tmp_path / "攻略.md", tmp_path / "新增.txt"
+    guide.write_text("# 南京旅游攻略\n旧版内容", encoding="utf8")
+    reads = []
+    original = Path.read_text
+
+    def counted(path, *args, **kwargs):
+        if path in (guide, added):
+            reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counted)
+    assert "旧版内容" in await rag.search("南京")
+    assert "旧版内容" in await rag.search("南京攻略")
+    assert reads == [guide]
+    added.write_text("# 南京旅游攻略\n新增内容", encoding="utf8")
+    assert "新增内容" in await rag.search("南京") and reads == [guide, added]
+    guide.write_text("# 南京旅游攻略\n新版内容", encoding="utf8")
+    updated = await rag.search("南京")
+    assert "新版内容" in updated and "旧版内容" not in updated and reads == [guide, added, guide]
+    added.unlink()
+    remaining = await rag.search("南京")
+    assert remaining.hits == 1 and "新增内容" not in remaining and reads == [guide, added, guide]
+    guide.unlink()
+    assert (await rag.search("南京")).hits == 0
+
+
+async def test_rag_deadline_and_validation(tmp_path):
+    rag = offline_rag(tmp_path)
+    for query, limit in [(" ", 2), ("南京", 0), ("南京", True)]:
+        with pytest.raises(ValueError):
+            await rag.search(query, k=limit)
+    started, release = Event(), Event()
+
+    def stalled(query, k):
+        started.set()
+        release.wait(2)
+        return [Document(page_content="南京延迟结果")]
+
+    rag._vector_store = Mock(similarity_search=stalled)
+    try:
+        with pytest.raises(SourceFailure) as failure:
+            await bounded(lambda: rag.search("南京"), seconds=0.2)
+        assert started.is_set() and failure.value.code == "TIMEOUT"
+    finally:
+        release.set()
 
 
 def test_chroma_incremental_rebuild_and_reopen(tmp_path):

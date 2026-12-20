@@ -1,11 +1,4 @@
-"""旅游攻略 RAG 检索模块。
-
-改进点：
-- 全项目统一使用 Settings.embedding_model，避免新旧向量维度不一致
-- 使用 SHA-256 完整内容哈希生成稳定去重 ID
-- 支持从本地目录构建、支持 Streamlit 上传文件增量入库
-- 当向量库尚未构建或未配置 Embedding API Key 时，优雅回退为本地攻略文档片段匹配
-"""
+"""按城市攻略分节入库，合并向量召回与本地文本检索。"""
 
 from __future__ import annotations
 
@@ -16,6 +9,7 @@ import re
 import tempfile
 import uuid
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, RLock
 from typing import Iterable, Optional
@@ -32,11 +26,29 @@ logger = logging.getLogger(__name__)
 SUPPORTED_EXTENSIONS = {".txt", ".md", ".pdf", ".csv"}
 _QUERY_SEPARATOR = re.compile(
     r"[^\w]+|自由行|[一两二三四五六七八九十\d]+[日天]游|旅游|旅行|攻略|景点|美食|交通|住宿|酒店|推荐|游玩|"
-    r"行程|路线|预算|[冬夏春秋]季|跨年|元旦|春节|国庆|周末|有什么|什么|好玩的?|有哪些|请问|想去"
+    r"行程|路线|预算|[冬夏春秋]季|跨年|元旦|春节|国庆|周末|有什么|好玩的?|有哪些|请问|想去|"
+    r"怎么[去走坐]?|如何|需要|提前|实名|预约|预订|订票|购票|门票|附近|周边|市内|住哪[里儿]?|吃什么|好吃的?|"
+    r"什么|哪里|在哪[里儿]?"
 )
 _GUIDE_TITLE = re.compile(r"([\u4e00-\u9fff]{2,8}?)市?(?:旅游|旅行|游玩|自由行)?攻略")
 # 城市名后跟街道后缀时保留整个街名供精确搜索。“南京路线”中的“路线”是查询意图。
 _NOT_STREET = r"(?![东南西北中]?(?:路(?!线|况|程)|街|大道|大街))"
+_INTENTS = (
+    re.compile(r"美食|小吃|吃什么|好吃|餐厅|餐馆|早餐|午餐|晚餐|夜宵|特色菜|火锅"),
+    re.compile(r"交通|怎么[去走坐]|路线|地铁|公交|换乘|高铁|机场|自驾|打车|乘车|步行(?!街)"),
+    re.compile(r"住宿|住哪|酒店|民宿|宾馆|客栈|订房"),
+    re.compile(r"预约|订票|购票|实名|预订|门票|放票"),
+    re.compile(r"景点|景区|游览|游玩|好玩|博物[院馆]|公园|名胜"),
+)
+_SUMMARY_LIMIT = 500
+
+
+def _city_pattern(names: Iterable[str]) -> re.Pattern:
+    alternatives = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    return re.compile(f"(?:{alternatives}){_NOT_STREET}")
+
+
+_KNOWN_CITY = _city_pattern(CITY_TO_AIRPORT_CODE)
 
 
 class SearchText(str):
@@ -50,14 +62,34 @@ class SearchText(str):
         return str(self), self.hits
 
 
+def _guide_city(title: str) -> str:
+    known = _KNOWN_CITY.search(title)
+    if known:
+        return known[0]
+    match = _GUIDE_TITLE.fullmatch(title)
+    return match[1] if match else ""
+
+
 def _guide_sections(doc: Document) -> Iterable[Document]:
-    """按攻略分节，让上传文件的后续分块也保有原来的标题。"""
-    for part in re.split(r"(?m)^[ \t]*---[ \t]*\r?$|(?=^#[ \t]+)", doc.page_content):
+    """在分块前确定攻略归属；旧向量块也可从正文标题或文件名恢复归属。"""
+    metadata = doc.metadata or {}
+    source = str(metadata.get("source") or "知识库")
+    boundary = r"(?m)^[ \t]*---[ \t]*\r?$|(?=^#[ \t]+|^##[ \t]+[^\n]+(?:旅游|旅行|游玩|自由行)攻略[ \t]*$)"
+    for part in re.split(boundary, doc.page_content):
         section = part.strip()
         if section:
-            heading = re.search(r"(?m)^#{1,6}[ \t]+(.+)$", section)
-            title = heading[1].strip() if heading else ""
-            yield Document(page_content=section, metadata={**doc.metadata, "title": title})
+            heading = re.match(r"^#{1,6}[ \t]+(.+)", section)
+            title = str(metadata.get("title") or "")
+            city = str(metadata.get("city") or "").removesuffix("市")
+            if heading and (not title or section.startswith("# ") or _GUIDE_TITLE.fullmatch(heading[1])):
+                title = heading[1].strip()
+                city = _guide_city(title) or city
+            city = city or _guide_city(title) or _guide_city(Path(source).stem)
+            if not city and (leading := _KNOWN_CITY.match(section)):
+                city = leading[0]
+            yield Document(
+                page_content=section, metadata={**metadata, "source": source, "title": title, "city": city}
+            )
 
 
 def generate_doc_id(doc: Document, chunk_index: int = 0) -> str:
@@ -69,15 +101,17 @@ def generate_doc_id(doc: Document, chunk_index: int = 0) -> str:
 
 
 def load_single_file(file_path: Path, display_source: Optional[str] = None) -> list[Document]:
-    """根据扩展名加载单个攻略文件（TXT / MD / PDF / CSV）。"""
-    from langchain_community.document_loaders import CSVLoader, PyPDFLoader, TextLoader
-
+    """加载单个文件，按攻略分节并保留原始来源。"""
     ext = file_path.suffix.lower()
     if ext in {".txt", ".md"}:
-        docs = TextLoader(str(file_path), encoding="utf-8").load()
+        docs = [Document(page_content=file_path.read_text(encoding="utf-8"), metadata={"source": str(file_path)})]
     elif ext == ".pdf":
+        from langchain_community.document_loaders import PyPDFLoader
+
         docs = PyPDFLoader(str(file_path)).load()
     elif ext == ".csv":
+        from langchain_community.document_loaders import CSVLoader
+
         docs = CSVLoader(str(file_path), encoding="utf-8").load()
     else:
         raise ValueError(f"不支持的文件格式: {ext}")
@@ -85,7 +119,7 @@ def load_single_file(file_path: Path, display_source: Optional[str] = None) -> l
     if display_source:
         for doc in docs:
             doc.metadata["source"] = display_source
-    return docs
+    return [section for doc in docs for section in _guide_sections(doc)]
 
 
 def load_documents_from_path(source_path: str | Path, *, strict: bool = False) -> list[Document]:
@@ -108,6 +142,131 @@ def load_documents_from_path(source_path: str | Path, *, strict: bool = False) -
                 raise
             logger.warning("加载文档失败，已跳过 [%s]: %s", file_path, exc)
     return docs
+
+
+@dataclass(frozen=True)
+class _Query:
+    cities: set[str]
+    terms: tuple[re.Pattern, ...]
+    intents: tuple[re.Pattern, ...]
+    keywords: set[str]
+
+    @classmethod
+    def parse(cls, text: str, documents: list[Document]) -> _Query:
+        names = {doc.metadata["city"] for doc in documents if doc.metadata.get("city")}
+        names.update(term[:-1] for term in _QUERY_SEPARATOR.split(text) if term.endswith("市") and len(term) > 2)
+        pattern = _KNOWN_CITY
+        if not names.issubset(CITY_TO_AIRPORT_CODE):
+            pattern = _city_pattern(names.union(CITY_TO_AIRPORT_CODE))
+        cities = set(pattern.findall(text))
+        remaining = re.sub(pattern.pattern + "市?", " ", text.casefold())
+        terms = {term for term in _QUERY_SEPARATOR.split(remaining) if len(term) >= 2}
+        intents = tuple(intent for intent in _INTENTS if intent.search(remaining))
+        keywords = {word for intent in intents for word in intent.findall(remaining)}
+        keywords.update(
+            word for word in _QUERY_SEPARATOR.split(text.casefold()) if len(word) >= 2 and word not in cities
+        )
+        return cls(
+            cities,
+            tuple(re.compile(re.escape(term) + _NOT_STREET) for term in sorted(terms)),
+            intents,
+            keywords or cities,
+        )
+
+    def accepts(self, doc: Document) -> bool:
+        city = doc.metadata["city"]
+        if self.cities:
+            if city and city not in self.cities:
+                return False
+            if not city and not _city_pattern(self.cities).search(doc.page_content):
+                return False
+        text = (doc.metadata["title"] + "\n" + doc.page_content).casefold()
+        return all(term.search(text) for term in self.terms)
+
+    def relevance(self, passage: str) -> tuple[int, int, int, int]:
+        text = passage.casefold()
+        terms = sum(bool(term.search(text)) for term in self.terms)
+        matches = [set(intent.findall(text)) for intent in self.intents]
+        exact = sum(word in text for word in self.keywords)
+        return terms, sum(map(bool, matches)), exact, sum(len(words) for words in matches)
+
+
+def _passages(body: str, query: _Query) -> Iterable[str]:
+    """短篇概览保留原文；具体问题按小节、段落和长段中的命中位置选取上下文。"""
+    if not query.terms and len(query.intents) != 1 and len(body) <= _SUMMARY_LIMIT:
+        yield body
+        return
+    heading = ""
+    for part in re.split(r"(?m)\n[ \t]*\n+|(?=^#{1,6}[ \t]+)", body):
+        paragraph = part.strip()
+        if not paragraph:
+            continue
+        if paragraph.startswith("#") and "\n" not in paragraph:
+            heading = paragraph + "\n"
+            continue
+        paragraph = heading + paragraph
+        heading = ""
+        if len(paragraph) <= _SUMMARY_LIMIT:
+            yield paragraph
+            continue
+        text = paragraph.casefold()
+        patterns = query.terms + query.intents or (_city_pattern(query.cities),)
+        found = False
+        for pattern in patterns:
+            offset = 0
+            while match := pattern.search(text, offset):
+                found = True
+                start = max(0, match.start() - _SUMMARY_LIMIT // 4)
+                yield paragraph[start:start + _SUMMARY_LIMIT].strip()
+                offset = match.start() + _SUMMARY_LIMIT // 2
+        if not found:
+            yield paragraph[:_SUMMARY_LIMIT]
+
+
+def _rank_results(text: str, documents: list[Document], limit: int) -> SearchText:
+    """同分时稳定保留向量召回顺序，正文及标题的匹配优先于召回顺位。"""
+    query = _Query.parse(text, documents)
+    if not query.cities and not query.terms:
+        return SearchText(f"知识库中未找到与「{text}」相关的攻略。", 0)
+    ranked = []
+    for doc in documents:
+        if not query.accepts(doc):
+            continue
+        title = doc.metadata["title"]
+        body = doc.page_content
+        first, _, rest = body.partition("\n")
+        if first.startswith("#") and first.lstrip("#").strip() == title:
+            body = rest.strip()
+        summary = max(
+            _passages(body, query),
+            key=lambda part: (query.relevance(title + "\n" + part), query.relevance(part)),
+            default="",
+        )
+        if not summary:
+            continue
+        relevance = query.relevance(title + "\n" + summary)
+        if not query.terms and len(query.intents) == 1 and not relevance[1]:
+            continue
+        score = (relevance, bool(doc.metadata["city"]), bool(title))
+        ranked.append((score, doc, summary))
+
+    lines = []
+    seen = []
+    for _, doc, summary in sorted(ranked, key=lambda item: item[0], reverse=True):
+        key = re.sub(r"[\W_]+", "", summary.casefold())
+        if not key or any(key in other or other in key for other in seen):
+            continue
+        seen.append(key)
+        title = doc.metadata["title"]
+        city = doc.metadata["city"]
+        location = f" · 城市: {city}" if city and city not in title else ""
+        heading = f"# {title}\n" if title else ""
+        lines.append(f"[{len(lines) + 1}] 来源: {doc.metadata['source']}{location}\n{heading}{summary}")
+        if len(lines) == limit:
+            break
+    if not lines:
+        return SearchText(f"知识库中未找到与「{text}」相关的攻略。", 0)
+    return SearchText("\n\n".join(lines), len(lines))
 
 
 class TravelRAG:
@@ -137,6 +296,7 @@ class TravelRAG:
         self._imported_ids: set[str] = set()
         self._uploaded_fallback_docs: list[Document] = []
         self._uploaded_files: set[tuple[str, bytes]] = set()
+        self._local_cache: dict[Path, tuple[tuple[int, ...], list[Document]]] = {}
         self._lock = RLock()
 
     def _get_embeddings(self):
@@ -167,8 +327,7 @@ class TravelRAG:
             logger.warning("读取已有向量库 ID 失败: %s", exc)
         return True
 
-    def _ingest_documents(self, documents: list[Document], *, force_recreate: bool = False) -> int:
-        split_docs = self.text_splitter.split_documents(documents)
+    def _ingest_chunks(self, split_docs: list[Document], *, force_recreate: bool = False) -> int:
         if not split_docs:
             if force_recreate:
                 raise ValueError("来源中没有可索引的文本，无法重建知识库。")
@@ -233,10 +392,10 @@ class TravelRAG:
         target = Path(source_path) if source_path else self.docs_directory
         docs = load_documents_from_path(target, strict=force_recreate)
         with self._lock:
-            return self._ingest_documents(docs, force_recreate=force_recreate)
+            return self._ingest_chunks(self.text_splitter.split_documents(docs), force_recreate=force_recreate)
 
     def ingest_uploaded_files(self, files: Iterable[tuple[str, bytes]]) -> dict[str, int | str]:
-        """导入用户上传的文件字节流（增量合并入向量库，无 Key 时加入本地兜底缓存）。"""
+        """上传分块在当前实例可本地检索，启用向量时也增量入库。"""
         file_count = chunks = 0
         vector = self._settings.has_embedding_model
         with self._lock, tempfile.TemporaryDirectory() as tmp_dir:
@@ -247,13 +406,9 @@ class TravelRAG:
                 tmp_path = Path(tmp_dir) / Path(filename).name
                 tmp_path.write_bytes(content)
                 docs = load_single_file(tmp_path, display_source=filename)
-                if vector:
-                    chunks += self._ingest_documents(docs)
-                else:
-                    sections = (section for doc in docs for section in _guide_sections(doc))
-                    split = self.text_splitter.split_documents(sections)
-                    self._uploaded_fallback_docs.extend(split)
-                    chunks += len(split)
+                split = self.text_splitter.split_documents(docs)
+                chunks += self._ingest_chunks(split) if vector else len(split)
+                self._uploaded_fallback_docs.extend(split)
                 self._uploaded_files.add(key)
                 file_count += 1
         return {"files": file_count, "chunks": chunks, "mode": "vector" if vector else "local_fallback"}
@@ -281,7 +436,7 @@ class TravelRAG:
             sorted(
                 str(p.name)
                 for p in self.docs_directory.rglob("*")
-                if p.is_file() and p.suffix.lower() in {".txt", ".md"}
+                if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
             )
             if self.docs_directory.exists()
             else []
@@ -292,71 +447,32 @@ class TravelRAG:
             "sources": sorted(set(local_files) | {name for name, _ in self._uploaded_files}),
         }
 
-    def _fallback_keyword_search(self, query: str, k: int) -> str:
-        """向量库不可用时的轻量本地文本检索，确保示例攻略开箱可查。"""
+    def _local_documents(self, stopped: Event) -> list[Document]:
+        """只重新解析发生变化的文件；用本次扫描结果替换快照，移除已删除的文件。"""
         with self._lock:
-            candidates: list[Document] = list(self._uploaded_fallback_docs)
-        if self.docs_directory.exists():
+            documents = list(self._uploaded_fallback_docs)
+            current = {}
             for path in sorted(self.docs_directory.rglob("*")):
-                if path.is_file() and path.suffix.lower() in {".txt", ".md"}:
-                    try:
-                        text = path.read_text(encoding="utf-8")
-                    except Exception:
-                        continue
-                    doc = Document(page_content=text, metadata={"source": path.name})
-                    candidates.extend(_guide_sections(doc))
-
-        if not candidates:
-            return SearchText("本地知识库暂无可用攻略文档。", 0)
-
-        terms = {term for term in _QUERY_SEPARATOR.split(query.casefold()) if len(term) >= 2}
-        # 从现有城市表和本地标题识别目的地，新增城市攻略无需再登记地名。
-        city_names = set(CITY_TO_AIRPORT_CODE)
-        for doc in candidates:
-            match = _GUIDE_TITLE.fullmatch(doc.metadata.get("title", ""))
-            if match:
-                city_names.add(match[1])
-        city_names.update(term[:-1] for term in terms if term.endswith("市") and len(term) > 2)
-        alternatives = "|".join(re.escape(city) for city in sorted(city_names, key=len, reverse=True))
-        city_pattern = re.compile(f"(?:{alternatives}){_NOT_STREET}")
-        target_cities = set(city_pattern.findall(query))
-        terms.update(target_cities)
-        # 对尚未收录的地名同样屏蔽路名后缀，例如“中山”“嘉兴”与“中山路”“嘉兴路”。
-        term_patterns = [re.compile(re.escape(term) + _NOT_STREET) for term in terms]
-        scored: list[tuple[int, Document]] = []
-        for doc in candidates:
-            title = doc.metadata.get("title", "").casefold()
-            body = doc.page_content.casefold()
-            if target_cities:
-                title_cities = set(city_pattern.findall(title))
-                subject_cities = title_cities or set(city_pattern.findall(body))
-                if target_cities.isdisjoint(subject_cities):
+                if stopped.is_set():
+                    return []
+                if path.suffix.lower() not in SUPPORTED_EXTENSIONS or not path.is_file():
                     continue
-            score = 0
-            for pattern in term_patterns:
-                if pattern.search(title):
-                    score += 5
-                elif pattern.search(body):
-                    score += 1
-                elif not target_cities:
-                    # 未识别出城市时保留全部具体条件，避免仅凭一道菜召回异地攻略。
-                    score = 0
-                    break
-            if score > 0:
-                scored.append((score, doc))
+                try:
+                    stat = path.stat()
+                    stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                    cached = self._local_cache.get(path)
+                    if not cached or cached[0] != stamp:
+                        source = str(path.relative_to(self.docs_directory))
+                        cached = (stamp, load_single_file(path, display_source=source))
+                    current[path] = cached
+                    documents.extend(cached[1])
+                except Exception as exc:
+                    logger.warning("加载本地攻略失败，已跳过 [%s]: %s", path, type(exc).__name__)
+            self._local_cache = current
+            return documents
 
-        if not scored:
-            return SearchText(f"知识库中未找到与「{query}」相关的攻略。", 0)
-
-        scored.sort(key=lambda item: item[0], reverse=True)
-        lines = ["（说明：向量库尚未构建，以下为本地攻略文本匹配结果）"]
-        for idx, (_, doc) in enumerate(scored[:k], 1):
-            source = doc.metadata.get("source", "本地文档")
-            lines.append(f"[{idx}] 来源: {source}\n{doc.page_content[:500]}")
-        return SearchText("\n\n".join(lines), len(lines) - 1)
-
-    async def search(self, query: str, k: Optional[int] = None) -> str:
-        """异步检索攻略内容（优先向量检索，未建库时自动回退本地文本匹配）。"""
+    async def search(self, query: str, k: Optional[int] = None) -> SearchText:
+        """异步合并向量与本地攻略候选，按相关性去重后返回前 k 条。"""
         top_k = self._settings.rag_search_k if k is None else k
         if not query.strip() or type(top_k) is not int or top_k < 1:
             raise ValueError("无效的知识库查询")
@@ -366,7 +482,8 @@ class TravelRAG:
         finally:
             stopped.set()
 
-    def _search_sync(self, query: str, top_k: int, stopped: Event) -> str:
+    def _search_sync(self, query: str, top_k: int, stopped: Event) -> SearchText:
+        documents = []
         try:
             with self._lock:
                 if stopped.is_set():
@@ -375,17 +492,16 @@ class TravelRAG:
             if stopped.is_set():
                 return SearchText("", 0)
             if store is not None:
-                docs = [doc for doc in store.similarity_search(query, k=top_k) if doc.page_content.strip()]
-                if not docs:
-                    return SearchText(f"知识库中未找到与「{query}」相关的攻略。", 0)
-                formatted = []
-                for idx, doc in enumerate(docs, 1):
-                    source = doc.metadata.get("source", "知识库")
-                    formatted.append(f"[{idx}] 来源: {source}\n{doc.page_content[:500]}")
-                return SearchText("\n\n".join(formatted), len(formatted))
+                for doc in store.similarity_search(query, k=top_k):
+                    if stopped.is_set():
+                        return SearchText("", 0)
+                    documents.extend(_guide_sections(doc))
         except Exception as exc:
             logger.warning("向量检索异常，降级为本地文本匹配: %s", type(exc).__name__)
 
         if stopped.is_set():
             return SearchText("", 0)
-        return self._fallback_keyword_search(query, top_k)
+        documents.extend(self._local_documents(stopped))
+        if stopped.is_set():
+            return SearchText("", 0)
+        return _rank_results(query, documents, top_k)

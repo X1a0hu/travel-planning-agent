@@ -169,11 +169,32 @@ uv run python scripts/build_kb.py --source data/travel_docs/sample_guides.txt
 uv run python scripts/build_kb.py --source data/travel_docs --force
 ```
 
-普通构建跳过已有分块。`--force` 按指定来源重新嵌入并移除该集合中已不属于来源的旧分块，其中可能包括网页上传的资料。更换向量维度时使用新的 `CHROMA_PERSIST_DIR`。磁盘向量库可跨进程重启复用。
+普通构建跳过已有分块。目录文件和上传文件先按攻略分节，再按 `RAG_CHUNK_SIZE` 和 `RAG_CHUNK_OVERLAP` 分块。多城资料建议每城用一个一级标题（如 `# 上海旅游攻略`、`# 南京旅游攻略`），也可用独占一行的 `---` 分隔。城市、标题和来源会随分块保留。
+
+原有 `travel_knowledge` 集合可直接查询，无须清空、迁移或强制重建。旧分块缺少元数据时，检索会尽量从正文标题和来源文件名识别城市。普通增量构建只追加新分块，分节边界变化时可能产生新块。`--force` 按指定来源重新嵌入并移除该集合中已不属于来源的旧分块，其中可能包括网页上传的资料。更换向量维度时使用新的 `CHROMA_PERSIST_DIR`。磁盘向量库可跨进程重启复用。
 
 **上传前请确认向量服务地址。** 上传时是否使用向量服务取决于 `has_embedding_model`。即使未填写密钥，只要 `EMBEDDING_MODEL` 非空且配置了兼容端点（`EMBEDDING_BASE_URL` 或继承的 `OPENAI_BASE_URL`），上传文档的文本分块仍可能发送到该服务。若只需本地文本检索，请在 `.env` 中显式设置 `EMBEDDING_MODEL=`，确认配置生效后再上传。此时上传内容进入当前进程的文本缓存。
 
-在网页侧边栏选择或拖入文件即可开始导入。相同文件名和内容在同一进程中只处理一次。未建向量库时，`TravelRAG` 可通过本地 TXT/MD 进行文本匹配。侧边栏显示当前模式和来源。
+在网页侧边栏选择或拖入文件即可开始导入。相同文件名和内容在同一进程中只处理一次。侧边栏显示当前模式和来源。
+
+### 混合检索与本地降级
+
+规划工具 `rag_search` 和直接调用 `TravelRAG.search` 使用同一条检索链路。即使向量库可用，也会一起检索本地攻略。系统按目的地排除异地内容，结合景点名称、美食、交通、住宿、预约等需求排序，合并重复片段后再取前 k 条。例如「上海南京路步行街」中的「南京路」按街名处理，不会切换到南京市。
+
+在异步代码中可直接查询内置资料：
+
+```python
+from travel_agent.tools import TravelRAG
+
+rag = TravelRAG()
+result = await rag.search("南京博物院怎么预约", k=1)
+if result.hits:
+    print(result)
+```
+
+示例首条会显示 `sample_guides.txt`、南京旅游攻略及实名预约说明。`search` 不传 `k` 时使用 `RAG_SEARCH_K`（默认 4）。结果是可当作字符串使用的 `SearchText`，每条展示来源、可用标题和命中段落摘要，长文从匹配处选取上下文。`hits` 是实际展示的条数；无匹配时为 0，规划工具返回 `EMPTY_RESULT`，不把提示语当作攻略。
+
+未配置 Embedding、未建库、向量服务异常、召回为空或候选不相关时，仍会查询 `TRAVEL_DOCS_DIR` 下的 TXT、MD、PDF、CSV 和当前实例已导入的上传分块。每次检索检查文件状态，只重新解析新增或修改的文件，删除后下次查询即移出本地缓存。**本地刷新不会改写 Chroma**：已持久化的旧分块仍可能被召回；如需从库中删除，请先核对上面的 `--force` 影响范围。
 
 ## 配置项
 
