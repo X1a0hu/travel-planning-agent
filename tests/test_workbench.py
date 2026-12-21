@@ -62,6 +62,8 @@ def test_static_module_contract():
 
     assert f'type="module" src="/static/app.js?v={version("app.js")}"' in html
     assert f'href="/static/styles.css?v={version("styles.css")}"' in html
+    mark = f'/static/mark.svg?v={version("mark.svg")}'
+    assert f'href="{mark}"' in html and f'src="{mark}"' in html
     for module in ("session.js", "itinerary.js", "planner.js"):
         assert f'from "./{module}?v={version(module)}"' in (STATIC / "app.js").read_text()
     assert f'/static/lake.webp?v={version("lake.webp")}' in html
