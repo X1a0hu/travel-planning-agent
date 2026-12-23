@@ -1,5 +1,5 @@
 import { escapeHtml } from "./escape.js";
-import { icon } from "./icons.js";
+import { icon } from "./icons.js?v=4d743eb4c0";
 
 export function compose({ text, origin, destination, date, days, budget, people, prefs }) {
   const cities = origin && destination ? `从${origin}出发去${destination}旅游` :
@@ -74,8 +74,11 @@ export function setupPlanner(els, notify) {
       origin && destination ? origin + " → " + destination : origin ? origin + "出发" : destination,
       date, days && days + " 天", budget && budget + " 元", people && people + " 人", ...prefs,
     ].filter(Boolean).join(" · ");
-    els.inputHint.textContent = "";
-    els.freeformInput.removeAttribute("aria-invalid");
+    const invalid = els.landingPlannerForm.querySelector('[aria-invalid="true"]');
+    if (invalid?.validity.valid) {
+      invalid.removeAttribute("aria-invalid");
+      els.inputHint.textContent = "";
+    }
   }
 
   function expand(open) {
@@ -112,7 +115,15 @@ export function setupPlanner(els, notify) {
 
   els.conditionsToggle.onclick = () => expand(els.tripConditions.hidden);
   els.landingPlannerForm.oninput = update;
-  els.tripConditions.addEventListener("invalid", () => expand(true), true);
+  els.landingPlannerForm.addEventListener("invalid", event => {
+    const field = event.target;
+    if (field !== els.landingPlannerForm.querySelector("input:invalid")) return;
+    els.landingPlannerForm.querySelector('[aria-invalid="true"]')?.removeAttribute("aria-invalid");
+    field.setAttribute("aria-invalid", "true");
+    els.inputHint.textContent = field === els.fieldDays ? "天数须为 1 至 30 的整数，请修改后再开始规划。" :
+      field === els.fieldPeople ? "出行人数须为正整数。" :
+      field === els.fieldBudget ? "预算须至少为 1 元。" : "请选择有效的出发日期。";
+  }, true);
   els.swapCitiesBtn.onclick = () => {
     [els.fieldOrigin.value, els.fieldDest.value] = [els.fieldDest.value, els.fieldOrigin.value];
     update();
@@ -120,8 +131,9 @@ export function setupPlanner(els, notify) {
   els.inspirationGrid.innerHTML = INSPIRATIONS.map((item, idx) => `
     <button type="button" data-inspiration-idx="${idx}">
       <img src="/static/${item.image}" alt="" width="800" height="550">
-      <span><strong>${escapeHtml(item.title)}</strong>
-        <small>${item.origin}出发 · ${item.days} 天 · ¥${item.budget}</small>
+      <span class="duration">${item.days} 天</span>
+      <span class="idea-copy"><strong>${escapeHtml(item.title)}</strong>
+        <small>${item.origin}出发 · 预算 <b>¥${item.budget}</b></small>
       </span>${icon("arrow")}
     </button>`).join("");
   els.inspirationGrid.onclick = event => {
@@ -152,5 +164,5 @@ export function setupPlanner(els, notify) {
     expand(false);
   }
   reset();
-  return { reset, query: () => compose(read()) };
+  return { reset, query: () => els.landingPlannerForm.reportValidity() ? compose(read()) : null };
 }

@@ -20,6 +20,9 @@ export function connectServices(els, state, showToast) {
     const totalTools = Number(st.mcp?.total_tools || 0);
 
     els.setupBanner.classList.toggle("hidden", ready);
+    els.serviceSummary.classList.toggle("is-error", !ready);
+    els.serviceSummary.textContent = !ready ? "模型未配置，请按配置说明设置密钥后重载。" :
+      connected ? `模型可用，已连接 ${connected} 项外部服务。` : "模型可用，当前使用本地模式。";
 
     if (!ready) {
       els.topStatusDot.className = "dot dot-warn";
@@ -83,6 +86,8 @@ export function connectServices(els, state, showToast) {
       if (request < appliedStatus) return;
       els.topStatusDot.className = "dot dot-err";
       els.topStatusText.textContent = "后端未响应";
+      els.serviceSummary.classList.add("is-error");
+      els.serviceSummary.textContent = "无法连接服务，请检查网络后重试。";
       els.modelKvBox.textContent = "无法读取模型状态，请重载配置。";
       showToast(`获取服务状态失败：${err.message}`);
     }
@@ -92,6 +97,8 @@ export function connectServices(els, state, showToast) {
     const request = ++settingsRequest;
     els.reloadConfigBtn.disabled = true;
     els.reloadConfigBtn.textContent = "重载中…";
+    els.drawerFeedback.classList.remove("is-error");
+    els.drawerFeedback.textContent = "正在检查模型与外部服务…";
     try {
       const resp = await fetch("/api/reload", { method: "POST" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -104,7 +111,7 @@ export function connectServices(els, state, showToast) {
       els.drawerFeedback.textContent = `重载失败，继续使用原配置。 ${err.message}`;
     } finally {
       els.reloadConfigBtn.disabled = false;
-      els.reloadConfigBtn.textContent = "重载配置与 MCP";
+      els.reloadConfigBtn.textContent = "重载配置与服务";
     }
   }
 

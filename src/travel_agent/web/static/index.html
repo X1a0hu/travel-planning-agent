@@ -3,22 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-  <meta name="theme-color" content="#4338CA">
+  <meta name="theme-color" content="#0964D9">
   <title>行序 · AI 旅行规划</title>
   <link rel="icon" type="image/svg+xml" sizes="any" href="/static/mark.svg?v=27039584ac">
-  <link rel="stylesheet" href="/static/styles.css?v=48972bdfe7">
+  <link rel="stylesheet" href="/static/styles.css?v=0134625193">
 </head>
 <body>
   <header class="topbar">
     <nav aria-label="主导航">
       <button id="brandHomeBtn" aria-label="行序首页"><img src="/static/mark.svg?v=27039584ac" alt="" width="38" height="38">行序</button>
-      <button id="tabStudioBtn" class="hidden" data-icon="map" aria-label="返回当前行程"><span>当前行程</span></button>
-      <button id="newTripBtn" class="hidden" data-icon="plus" aria-label="新建行程" title="新建行程 Ctrl+K"><span>新建行程</span></button>
+      <button id="newTripBtn" data-icon="plus" aria-label="新建行程" title="新建行程 Ctrl+K"><span>新建行程</span></button>
+      <button id="tabStudioBtn" data-icon="map" aria-label="当前行程"><span>当前行程</span></button>
       <button id="sessionsBtn" data-icon="history" aria-controls="historyView" aria-expanded="false" aria-label="历史记录"><span>历史记录</span></button>
       <button id="statusChipBtn" aria-controls="settingsDrawer" aria-expanded="false" aria-label="服务状态">
         <i id="topStatusDot" class="dot"></i><span id="topStatusText">连接中…</span>
       </button>
-      <button id="openDrawerBtn" aria-controls="settingsDrawer" aria-expanded="false" data-icon="settings" aria-label="设置" title="设置"></button>
+      <button id="openDrawerBtn" aria-controls="settingsDrawer" aria-expanded="false" data-icon="settings" aria-label="设置" title="设置"><span>设置</span></button>
     </nav>
   </header>
 
@@ -29,30 +29,37 @@
     </div>
     <section class="hero" aria-labelledby="headline">
       <img src="/static/lake.webp?v=2492917bd3" class="landscape" fetchpriority="high" alt="">
-      <h1 id="headline">下一站，想去哪儿？</h1>
-      <p>说说你的旅行想法，让 AI 帮你安排每一天。</p>
+      <div class="hero-copy">
+        <h1 id="headline">下一站，想去哪儿？</h1>
+        <p>说说你的旅行想法，让 AI 帮你安排每一天。</p>
+        <span data-icon="pin">杭州 · 西湖</span>
+      </div>
+    </section>
+    <section class="planner" aria-label="新建行程">
       <form id="landingPlannerForm" aria-label="规划旅行">
+        <div class="trip-fields">
+          <div class="cities">
+            <label>出发地<input id="fieldOrigin" placeholder="从哪出发"></label>
+            <button type="button" id="swapCitiesBtn" aria-label="交换出发地与目的地" data-icon="swap"></button>
+            <label class="destination"><span data-icon="pin">目的地</span><input id="fieldDest" placeholder="多地用逗号分隔"></label>
+          </div>
+          <div class="params">
+            <label>出发日期<input id="fieldDate" type="date" aria-describedby="inputHint"></label>
+            <label>天数<input id="fieldDays" type="number" min="1" max="30" placeholder="3" aria-describedby="inputHint"></label>
+            <label>出行人数<input id="fieldPeople" type="number" min="1" placeholder="1" aria-describedby="inputHint"></label>
+            <label>预算（元）<input id="fieldBudget" type="number" min="1" step="any" placeholder="1500" aria-describedby="inputHint"></label>
+          </div>
+        </div>
         <label for="freeformInput" class="sr">旅行需求</label>
-        <textarea id="freeformInput" rows="3" placeholder="例如，上海出发，杭州三日游，预算1500元，想逛西湖、喝龙井茶…" aria-describedby="inputHint"></textarea>
+        <textarea id="freeformInput" rows="2" placeholder="也可以直接说：上海出发，杭州三日游，预算1500元，想逛西湖、喝龙井茶…" aria-describedby="inputHint"></textarea>
         <div id="inputHint" role="alert"></div>
         <div class="composer-row">
-          <button type="button" id="conditionsToggle" aria-expanded="false" aria-controls="tripConditions" data-icon="tune">旅行条件<i data-icon="down"></i></button>
+          <button type="button" id="conditionsToggle" aria-expanded="false" aria-controls="tripConditions" data-icon="tune">旅行偏好<i data-icon="down"></i></button>
           <button type="button" id="landingUploadBtn" data-icon="upload" aria-describedby="landingUploadStatus" title="支持 TXT、MD、PDF、CSV">上传攻略</button>
         </div>
         <p id="landingUploadStatus" role="status"></p>
         <p id="conditionSummary"></p>
         <div id="tripConditions" hidden>
-          <div class="cities">
-            <label>出发地<input id="fieldOrigin" placeholder="上海"></label>
-            <button type="button" id="swapCitiesBtn" aria-label="交换出发地与目的地" data-icon="swap"></button>
-            <label>目的地<input id="fieldDest" placeholder="多地用逗号分隔"></label>
-          </div>
-          <div class="params">
-            <label>出发日期<input id="fieldDate" type="date"></label>
-            <label>天数<input id="fieldDays" type="number" min="1" max="30" placeholder="3"></label>
-            <label>预算（元）<input id="fieldBudget" type="number" min="1" step="any" placeholder="1500"></label>
-            <label>出行人数<input id="fieldPeople" type="number" min="1" placeholder="1"></label>
-          </div>
           <div id="prefChipsRow" role="group" aria-label="旅行偏好"></div>
         </div>
         <div class="launch"><button id="landingSubmitBtn" class="primary" type="submit" data-icon="spark">开始规划</button></div>
@@ -72,7 +79,7 @@
     </div>
     <section id="boardPane" aria-labelledby="boardTitle">
       <header class="board-head">
-        <h1 id="boardTitle">我的行程</h1>
+        <h1 id="boardTitle" data-icon="map">我的行程</h1>
         <button id="detailsBtn" data-icon="list" aria-controls="detailPane" aria-expanded="false">预算与来源</button>
         <button data-board-action="print" data-icon="print" aria-label="打印" title="打印行程"></button>
         <button id="toggleChat" data-icon="chat" aria-label="展开 AI 对话" aria-controls="chatPane" aria-expanded="true"></button>
@@ -87,17 +94,19 @@
         <h2 id="chatTitle" data-icon="spark">AI 旅行助手</h2>
         <button id="closeChat" data-icon="close" aria-label="收起 AI 对话"></button>
       </header>
-      <div id="chatMessages" class="scroll" role="log" tabindex="0" aria-label="对话记录"></div>
-      <div id="chatFeedback" class="run-feedback"></div>
-      <div id="refineChips" role="group" aria-label="快捷调整"></div>
-      <form id="followupForm">
-        <textarea id="followupInput" rows="2" aria-label="追问或修改行程" placeholder="想怎么调整行程？"></textarea>
-        <button id="followupSendBtn" type="submit" class="primary" data-icon="send" aria-label="发送追问" disabled></button>
-      </form>
+      <div id="chatMessages" class="scroll" role="log" tabindex="0" aria-label="对话记录" aria-relevant="additions"></div>
+      <div class="chat-tools">
+        <div id="chatFeedback" class="run-feedback"></div>
+        <div id="refineChips" role="group" aria-label="快捷调整"></div>
+        <form id="followupForm">
+          <textarea id="followupInput" rows="2" aria-label="追问或修改行程" placeholder="例如，第二天减少步行…"></textarea>
+          <button id="followupSendBtn" type="submit" class="primary" data-icon="send" aria-label="发送追问" disabled></button>
+        </form>
+      </div>
     </aside>
     <aside id="detailPane" class="hidden" aria-labelledby="detailTitle" inert>
       <header class="panel-head">
-        <h2 id="detailTitle">行程详情</h2>
+        <h2 id="detailTitle" data-icon="list">行程详情</h2>
         <button id="closeDetailsBtn" data-icon="close" aria-label="关闭详情"></button>
       </header>
       <div id="detailScroll" class="scroll" tabindex="0" aria-label="行程详情">
@@ -121,13 +130,13 @@
     </header>
     <div class="drawer-body">
       <button id="drawerNewTripBtn" data-icon="plus" class="primary">新建行程</button>
-      <p>当前页面中的行程，刷新后不再显示。</p>
+      <p>仅保留本页行程，刷新或关闭页面后将清空。</p>
       <div id="threadList"></div>
       <button id="resetThreadBtn" class="danger" data-icon="reset">重置当前会话</button>
     </div>
   </section>
-  <dialog id="confirmReset" aria-labelledby="resetTitle">
-    <h2 id="resetTitle">重置当前会话？</h2><p>当前行程和对话将被清除，此操作无法撤销。</p>
+  <dialog id="confirmReset" aria-labelledby="resetTitle" aria-describedby="resetWarning">
+    <h2 id="resetTitle" data-icon="reset">重置当前会话？</h2><p id="resetWarning">当前行程和对话将被清除，此操作无法撤销。</p>
     <form method="dialog"><button autofocus value="cancel">取消</button><button value="reset" class="danger">确认重置</button></form>
   </dialog>
   <section id="settingsDrawer" class="drawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="drawerTitle" inert>
@@ -136,27 +145,39 @@
       <button id="closeDrawerBtn" data-icon="close" aria-label="关闭设置"></button>
     </header>
     <div class="drawer-body">
-      <h3>模型配置</h3>
-      <div id="modelKvBox">正在读取模型状态…</div>
-      <p>在服务器的 .env 中配置 OPENAI_API_KEY 和模型，更新服务配置后在这里重载。</p>
-      <button id="reloadConfigBtn" class="secondary">重载配置与 MCP</button>
-      <div id="drawerFeedback" role="status"></div>
-      <h3>外部服务 <span id="mcpSummaryPill"></span></h3>
-      <div id="mcpList"></div>
-      <h3>规划参数</h3>
-      <label for="maxStepsSlider">最大调研轮数 <output id="maxStepsValue">10 轮</output></label>
-      <input id="maxStepsSlider" type="range" min="3" max="20" value="10">
-      <h3>默认旅行偏好</h3>
-      <div id="defaults" role="group" aria-label="默认旅行偏好"></div>
-      <p id="saved" role="status">更改自动应用于本页后续规划。</p>
-      <h3>旅行攻略 <span id="kbModePill"></span></h3>
-      <div id="kbSourceList"></div>
-      <button id="uploadZone" data-icon="upload"><span id="uploadLabel">点击或拖拽上传攻略（TXT / MD / PDF / CSV）</span></button>
-      <div id="uploadFeedback" role="status"></div>
+      <section class="setting-group">
+        <h3 data-icon="spark">模型与服务</h3>
+        <p id="serviceSummary" role="status">正在连接服务…</p>
+        <div id="modelKvBox">正在读取模型状态…</div>
+        <details>
+          <summary>配置说明与外部服务</summary>
+          <p>在服务器的 .env 中配置 OPENAI_API_KEY 和模型，更新服务配置后在这里重载。</p>
+          <p>外部服务 · <span id="mcpSummaryPill"></span></p>
+          <div id="mcpList"></div>
+        </details>
+        <button id="reloadConfigBtn" class="secondary">重载配置与服务</button>
+        <div id="drawerFeedback" role="status"></div>
+      </section>
+      <section class="setting-group">
+        <h3 data-icon="tune">规划参数</h3>
+        <label for="maxStepsSlider">最大调研轮数 <output id="maxStepsValue">10 轮</output></label>
+        <input id="maxStepsSlider" type="range" min="3" max="20" value="10">
+      </section>
+      <section class="setting-group">
+        <h3 data-icon="compass">默认偏好</h3>
+        <div id="defaults" role="group" aria-label="默认旅行偏好"></div>
+        <p id="saved" role="status">更改自动应用于本页后续规划。</p>
+      </section>
+      <section class="setting-group">
+        <h3 data-icon="upload">攻略管理 <span id="kbModePill"></span></h3>
+        <div id="kbSourceList"></div>
+        <button id="uploadZone" data-icon="upload"><span id="uploadLabel">点击或拖拽上传攻略（TXT / MD / PDF / CSV）</span></button>
+        <div id="uploadFeedback" role="status"></div>
+      </section>
     </div>
   </section>
   <div id="toastRegion" role="status"></div>
   <input type="file" id="kbFileInput" accept=".txt,.md,.pdf,.csv" multiple hidden>
-  <script type="module" src="/static/app.js?v=06589de16a"></script>
+  <script type="module" src="/static/app.js?v=b992ecfa62"></script>
 </body>
 </html>

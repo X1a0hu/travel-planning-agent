@@ -62,22 +62,33 @@ def test_static_module_contract():
 
     assert f'type="module" src="/static/app.js?v={version("app.js")}"' in html
     assert f'href="/static/styles.css?v={version("styles.css")}"' in html
+    credits = (STATIC / "credits.html").read_text()
+    assert f'href="/static/styles.css?v={version("styles.css")}"' in credits
     mark = f'/static/mark.svg?v={version("mark.svg")}'
     assert f'href="{mark}"' in html and f'src="{mark}"' in html
-    for module in ("session.js", "itinerary.js", "planner.js"):
+    for module in ("session.js", "itinerary.js", "planner.js", "services.js", "icons.js"):
         assert f'from "./{module}?v={version(module)}"' in (STATIC / "app.js").read_text()
+    for importer in ("planner.js", "itinerary.js"):
+        assert f'from "./icons.js?v={version("icons.js")}"' in (STATIC / importer).read_text()
     assert f'/static/lake.webp?v={version("lake.webp")}' in html
     for photo in ("coast.webp", "hangzhou.webp", "nanjing.webp", "xian.webp"):
         assert f'"{photo}?v={version(photo)}"' in (STATIC / "planner.js").read_text()
+    for photo in ("lake.webp", "coast.webp", "hangzhou.webp", "nanjing.webp", "xian.webp"):
+        assert f'/static/{photo}?v={version(photo)}' in credits
     assert 'data-mobile-pane="board"' in html
     for pane, pressed in (("talk", False), ("read", True)):
         tag = re.search(fr'<button [^>]*id="{pane}Btn"[^>]*>', html).group()
         assert ("is-active" in tag) == pressed
         assert f'aria-pressed="{str(pressed).lower()}"' in tag
-    order = ["headline", "freeformInput", "conditionsToggle", "tripConditions", "landingSubmitBtn",
+    order = ["headline", "fieldOrigin", "fieldDest", "fieldDate", "fieldDays", "fieldPeople", "fieldBudget",
+             "freeformInput", "conditionsToggle", "tripConditions", "landingSubmitBtn",
              "inspirationTitle", "boardPane", "chatPane", "detailPane"]
     indices = [html.index(f'id="{key}"') for key in order]
     assert indices == sorted(indices)
+    assert 'id="fieldDays" type="number" min="1" max="30"' in html
+    assert html.count('class="setting-group"') == 4
+    for group in ("模型与服务", "规划参数", "默认偏好", "攻略管理"):
+        assert group in html
     assert "行序" in html and "mark.svg" in html and "lake.webp" in html
     assert not (STATIC / "artwork.js").exists()
     for file in STATIC.glob("*.js"):
@@ -944,6 +955,11 @@ const html=board(t)+details(t);
 for(const text of ['南京','天气待确认','重查天气','参考车次','民宿','待估算','建议','生成建议','&lt;img&gt;'])
   assert(html.includes(text),text);
 assert(!/第99天|有票|<img>/.test(html));
+assert.match(html, /预算总览.*分类费用.*住宿 <span>待估算.*资料来源/s);
+assert.match(html, /目标日余票未核实/);
+assert.match(html, /费用 · 待估算/);
+assert.doesNotMatch(html, /CNY 0/);
+assert.match(html, /class="route-strip"[^>]*>.*&lt;img&gt;/s);
 assert.equal(publicLink('javascript:alert(1)'),'');
 assert.equal(publicLink('https://a:b@example.org/'),'');
 assert.match(publicLink('https://example.org/'),/noopener noreferrer/);
@@ -1336,7 +1352,9 @@ async def test_browser_workbench(tmp_path):
             await page.set_viewport_size(dict(width=width, height=850))
             await page.goto("http://localhost/")
             assert await page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
-            assert not await page.is_visible("#fieldDest")
+            for selector in ("#newTripBtn", "#tabStudioBtn", "#sessionsBtn", "#openDrawerBtn", "#fieldDest", "#fieldDays"):
+                assert await page.is_visible(selector)
+            assert not await page.is_visible("#prefChipsRow")
             assert await page.get_attribute("#conditionsToggle", "aria-expanded") == "false"
             assert await page.inner_text("#headline") == "下一站，想去哪儿？"
             assert await page.evaluate("""async () => {
@@ -1383,6 +1401,12 @@ async def test_browser_workbench(tmp_path):
                 assert payloads[1] == {k: payloads[0][k] for k in ("thread_id", "run_id")} | {"after_seq": 1}
             await page.wait_for_selector('[data-state="partial"]')
             thread_id = await page.get_attribute("#studioView", "data-thread-id")
+            if width == 375:
+                assert len(payloads) == 2 and payloads[0]["thread_id"] == thread_id
+                assert await page.locator("#chatMessages > div").count() == 2
+                await page.click("#sessionsBtn")
+                assert await page.locator("[data-select-thread]").count() == 1
+                await page.keyboard.press("Escape")
             await check_panes(page, width, "board")
             await measure_layout(page, width, "initial")
             original_version = await page.get_attribute("#studioView", "data-result-version")
@@ -1491,6 +1515,14 @@ async def test_browser_workbench(tmp_path):
             assert "用时 75分钟" in await page.inner_text('[data-evidence-id="rail"]')
             await page.keyboard.press("Escape")
             assert await link.evaluate(focused)
+            other_id = await page.get_attribute("#studioView", "data-thread-id")
+            await page.click('[data-select-day="1"]')
+            if width <= 900:
+                await page.click("#talkBtn")
+            await page.fill("#followupInput", "多看海")
+            if width <= 900:
+                await page.click("#readBtn")
+            other_top = await page.eval_on_selector("#boardScroll", "el => el.scrollTop")
             await switch_back(page, thread_id)
             assert await page.get_attribute("#studioView", "data-result-version") == version
             assert await page.is_visible('[data-select-day="2"][aria-selected="true"]')
@@ -1511,8 +1543,17 @@ async def test_browser_workbench(tmp_path):
             await page.emulate_media(media="screen")
             await page.evaluate("window.dispatchEvent(new Event('afterprint'))")
             await check_panes(page, width, "chat" if width <= 900 else "board")
-            assert await page.is_visible('[data-select-day="2"][aria-selected="true"]')
             assert await page.locator("#boardPane").evaluate("el => el.inert") == (width <= 900)
+            if width <= 900:
+                assert not await page.is_visible("#boardPane")
+                await page.click("#readBtn")
+            assert await page.is_visible('[data-select-day="2"][aria-selected="true"]')
+            await switch_back(page, other_id)
+            assert await page.is_visible('[data-select-day="1"][aria-selected="true"]')
+            assert await page.eval_on_selector("#boardScroll", "el => el.scrollTop") == pytest.approx(other_top, abs=1)
+            if width <= 900:
+                await page.click("#talkBtn")
+            assert await page.input_value("#followupInput") == "多看海"
             assert await page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
         assert errors == []
         assert messages == ["杭州", "青岛"] * len(WIDTHS)
@@ -1824,6 +1865,44 @@ async def test_browser_upload_and_status_ordering(delayed_path):
         await browser.close()
 
 
+async def test_browser_service_configuration_and_retry():
+    from urllib.parse import urlsplit
+
+    playwright = pytest.importorskip("playwright.async_api", reason="Browser host requires Playwright")
+    methods = []
+
+    async def serve(route):
+        path = urlsplit(route.request.url).path
+        if path == "/api/status":
+            return await route.fulfill(json={"ready": False})
+        if path == "/api/reload":
+            methods.append(route.request.method)
+            if len(methods) == 1:
+                return await route.fulfill(status=503, json={"detail": "不可用"})
+            return await route.fulfill(json={"ready": True, "model": {"chat_model": "ready-model"}})
+        return await serve_workbench_page(route, path)
+
+    async with playwright.async_playwright() as pw:
+        browser = await pw.chromium.launch()
+        page = await browser.new_page()
+        page.set_default_timeout(5000)
+        await page.route("**/*", serve)
+        await page.goto("http://localhost/")
+        await page.click("#setupOpenDrawerBtn")
+        await playwright.expect(page.locator("#serviceSummary")).to_contain_text("未配置")
+        await page.click("#reloadConfigBtn")
+        await playwright.expect(page.locator("#drawerFeedback")).to_contain_text("重载失败")
+        assert await page.is_enabled("#reloadConfigBtn")
+        await page.click("#reloadConfigBtn")
+        await playwright.expect(page.locator("#drawerFeedback")).to_contain_text("已重载")
+        assert methods == ["POST", "POST"]
+        assert "ready-model" in await page.inner_text("#modelKvBox")
+        await page.keyboard.press("Escape")
+        assert not await page.is_visible("#setupBanner")
+        await playwright.expect(page.locator("#openDrawerBtn")).to_be_focused()
+        await browser.close()
+
+
 async def test_browser_planning_turns_and_result_protection():
     from urllib.parse import urlsplit
 
@@ -1926,6 +2005,12 @@ async def test_browser_planning_turns_and_result_protection():
         assert requests[2]["run_id"] != requests[1]["run_id"]
         assert "1,200" in await page.inner_text("#boardContent")
         assert await page.locator("#chatMessages > div").count() == 4
+        await page.click('[data-board-action="copy"]')
+        assert await page.evaluate("window.copiedPlan") == hangzhou_result(1200)["final_answer"]
+        async with page.expect_download() as download:
+            await page.click('[data-board-action="export"]')
+        updated_file = await (await download.value).path()
+        assert updated_file.read_text(encoding="utf-8") == hangzhou_result(1200)["final_answer"]
         await page.press('[data-select-day="1"]', "ArrowRight")
         saved = await page.inner_html("#boardContent")
         await page.fill("#followupInput", "周末出发")
@@ -2151,6 +2236,11 @@ async def test_browser_delayed_reset_with_settings_open(switch_thread, open_sett
         await page.click("#sessionsBtn")
         await page.click("#resetThreadBtn")
         assert await page.is_visible("#confirmReset")
+        await playwright.expect(page.locator('#confirmReset button[value="cancel"]')).to_be_focused()
+        await page.keyboard.press("Enter")
+        await playwright.expect(page.locator("#resetThreadBtn")).to_be_focused()
+        assert not resets and await view.get_attribute("data-result-version") == "R1"
+        await page.click("#resetThreadBtn")
         await page.click('#confirmReset button[value="reset"]')
         await asyncio.wait_for(pending.wait(), 5)
         assert resets == [{"thread_id": original}]
@@ -2460,7 +2550,8 @@ assert.notEqual(t.start(t.draft,10).input.run_id,r.input.run_id);
 
 
 @pytest.mark.parametrize("width", [375, 1440])
-async def test_browser_xingxu_validation_and_walking_adjustment(width):
+@pytest.mark.parametrize("days", ["", "3"], ids=["natural-duration", "corrected-duration"])
+async def test_browser_xingxu_validation_and_walking_adjustment(width, days):
     from urllib.parse import urlsplit
 
     playwright = pytest.importorskip("playwright.async_api", reason="Browser host requires Playwright")
@@ -2514,8 +2605,25 @@ async def test_browser_xingxu_validation_and_walking_adjustment(width):
         await page.click("#conditionsToggle")
         assert "2 人" in await page.inner_text("#conditionSummary")
         plan = "上海出发，杭州三日游，预算1500元"
+        await page.fill("#freeformInput", plan)
+        await page.fill("#fieldDays", "31")
+        await page.click("#landingSubmitBtn")
+        await playwright.expect(page.locator("#inputHint")).to_contain_text("1 至 30")
+        await playwright.expect(page.locator("#fieldDays")).to_be_focused()
+        assert await page.get_attribute("#fieldDays", "aria-invalid") == "true"
+        assert await page.get_attribute("#studioView", "data-thread-id") is None
+        await page.click("#sessionsBtn")
+        assert await page.locator("[data-select-thread]").count() == 0
+        await page.keyboard.press("Escape")
+        assert not requests
+        await page.fill("#fieldDays", days)
+        assert not await page.inner_text("#inputHint")
         await submit_turn(page, "#freeformInput", plan)
-        assert requests[0]["message"] == "2 人同行。补充说明：" + plan
+        assert len(requests) == 1
+        if days:
+            assert requests[0]["message"] == "玩 3 天，2 人同行。补充说明：" + plan
+        else:
+            assert requests[0]["message"] == "2 人同行。补充说明：" + plan
         assert await page.locator("[data-day]:visible").count() == 3
         await page.click('[data-select-day="2"]')
         if width == 375:

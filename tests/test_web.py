@@ -220,8 +220,8 @@ def test_static_assets_and_editorial_tokens(tmp_path):
 
         css = client.get("/static/styles.css")
         assert css.status_code == 200
-        assert "--canvas: #F7F8FA;" in css.text
-        assert "--brand: #4338CA;" in css.text
+        assert "--canvas: #F3F6FA;" in css.text
+        assert "--brand: #0964D9;" in css.text
         assert "--radius: 16px;" in css.text
         assert "--radius-sm: 12px;" in css.text
         assert "--target: 44px;" in css.text
@@ -241,9 +241,12 @@ def test_static_assets_and_editorial_tokens(tmp_path):
         assert 'href="/static/credits.html"' in html.text
         credits = client.get("/static/credits.html")
         assert credits.status_code == 200
+        assert "行序" in credits.text and 'class="photo-credits"' in credits.text
+        assert "https://www.flickr.com/photos/cadampol/15730606661/" in credits.text
         assert credits.text.count("https://commons.wikimedia.org/wiki/File:") == 5
         assert credits.text.count("https://creativecommons.org/licenses/by-sa/") == 5
         for name in ("lake", "nanjing", "hangzhou", "coast", "xian"):
+            assert f'/static/{name}.webp?v=' in credits.text
             image = client.get(f"/static/{name}.webp")
             assert image.status_code == 200 and image.headers["content-type"] == "image/webp"
             data = image.content

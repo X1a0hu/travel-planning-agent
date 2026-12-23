@@ -1,7 +1,8 @@
 import { escapeHtml as esc } from "./escape.js";
 import { categories } from "./validation.js";
+import { icon } from "./icons.js?v=4d743eb4c0";
 
-const kinds = { generated: "生成建议", live: "实时查询", reference: "参考资料" };
+const kinds = { generated: "AI 生成建议", live: "实时查询", reference: "参考资料" };
 const aggregates = {
   unavailable: "当前信息无法核实", conflict: "来源存在分歧，请核对",
   partial: "部分信息待确认", ok: "已收到查询结果", not_queried: "尚未查询外部资料",
@@ -39,9 +40,13 @@ function location(target) {
 }
 
 function referenceTrain(item) {
-  return item.category === "transport" && (item.kind === "reference" ||
-    item.data?.availability_verified === false ||
-    (item.valid_date && item.target_date && item.valid_date !== item.target_date));
+  if (item.category !== "transport") return false;
+  const data = item.data || {};
+  if (item.kind === "reference" || data.availability_verified === false ||
+      (item.valid_date && item.target_date && item.valid_date !== item.target_date)) return true;
+  if (data.availability_verified === true && item.target_date && item.target_date === item.valid_date) return false;
+  return Boolean(data.train_number || data.train || data.trains || data.seats || data.reference_train ||
+    /余票|有票|无票|售罄/.test(typeof data === "string" ? data : data.text));
 }
 
 function disputedFields(item, sources) {
@@ -91,12 +96,15 @@ function facts(item, disputed) {
     // Never copy arbitrary seat inventory or unstructured ticket text into the reference view.
     const train = [data.train_number, data.reference_train].find(v =>
       typeof v === "string" && /^[A-Za-z]?\d{1,6}$/.test(v));
-    return join([train, data.presale_notice, data.expected_sale_date && "预计开售 " + data.expected_sale_date]);
+    return join([disputed.has("train_number") || disputed.has("reference_train") ? "" : train,
+      !disputed.has("presale_notice") ? data.presale_notice : "",
+      !disputed.has("expected_sale_date") && data.expected_sale_date ? "预计开售 " + data.expected_sale_date : ""]);
   }
   const details = typeof data === "object" ? Object.entries(data)
     .filter(([k]) => !disputed.has(k) && !Object.hasOwn(metrics, k) &&
       !["url", "attribution", "valid_date", "city", "units"].includes(k))
     .map(([key, v]) => {
+      if (v == null || v === "") return key + " 待确认";
       if (typeof v === "object") return JSON.stringify(v);
       if (["text", "description", "label", "entity_id"].includes(key)) return v;
       const unit = data.units?.[key];
@@ -117,7 +125,7 @@ export function sourceCard(thread, item) {
       data-evidence-id="${id}" data-source-status="${esc(item.status)}" data-source-kind="${esc(item.kind)}">
     <strong>${summary(item, disputed)}</strong>
     <div>${join([item.source, item.transport, attribution])} ${publicLink(url)}</div>
-    <div>查询时间 ${esc(item.queried_at)}</div>
+    <div>查询时间 ${esc(item.queried_at || "未知")}</div>
     <div>适用日期 ${esc(item.valid_date || "未知")}</div>
     <div>${facts(item, disputed)}</div>${retry}</article>`;
 }
@@ -135,25 +143,29 @@ export function conflicts(sources) {
 }
 
 function budgetCard(budget) {
-  if (!budget) return "";
+  budget ??= {};
   const count = budget.traveler_count ?? budget.travelers;
-  return `<section class="info-card" data-anchor="budget"><h3 class="day-title">费用估算</h3>
+  const expenses = Object.entries(budget.breakdown || budget.items || {});
+  return `<section class="info-card" data-anchor="budget"><h3 class="day-title">预算总览</h3>
     <div>预计总额 <strong>${money(budget.estimated_total, budget.currency)}</strong></div>
     <div>预算上限 ${budget.limit > 0 ? money(budget.limit, budget.currency) : "未指定"}</div>
     ${count ? `<div>人数 ${esc(count)}</div>` : ""}
-    ${Object.entries(budget.breakdown || budget.items || {}).map(([name, value]) =>
-      `<div class="kv-row" data-expense="${esc(name)}">${esc(name)} <span>${money(value, budget.currency)}</span></div>`).join("")}
+    </section>
+    <section class="info-card" data-anchor="expenses"><h3>分类费用</h3>
+    ${expenses.map(([name, value]) =>
+      `<div class="kv-row" data-expense="${esc(name)}">${esc(name)} <span>${money(value, budget.currency)}</span></div>`).join("") || "暂无分类估算"}
+    <p>费用为行程估算，待估算项不代表免费。可从每日安排中的来源标记核对依据。</p>
     </section>`;
 }
 
 export function details(thread) {
   const { sources, itinerary } = thread.result || {};
-  return budgetCard(itinerary?.budget) + (sources?.items?.length ? `
-    <section><h3 class="day-title">资料来源</h3>
+  return budgetCard(itinerary?.budget) + `<section class="sources"><h3 class="day-title">资料来源</h3>
+    <p>AI 生成建议不代表实时查询结果。</p>` + (sources?.items?.length ? `
       <div data-aggregate>${aggregate(sources)}</div>
       <div data-conflicts>${conflicts(sources)}</div>
       <div class="timeline-days">${sources.items.map(item => sourceCard(thread, item)).join("")}</div>
-    </section>` : "<p>暂无来源记录</p>");
+    </section>` : "<p>暂无来源记录</p></section>");
 }
 
 export function transportText(item, sources) {
@@ -162,18 +174,20 @@ export function transportText(item, sources) {
   return reference ? { title: "参考车次", description: "目标日余票未核实" } : item;
 }
 
-function slot(item, label, sources, currency, anchor) {
+function slot(item, label, sources, currency, anchor, number) {
   const route = [item.origin, item.destination].filter(Boolean).join(" → ");
   const time = [item.departure_time, item.arrival_time].filter(Boolean).join(" – ");
   const kind = item.kind || "generated";
   const ids = item.evidence_ids || [];
   const { title, description } = label === "交通" ? transportText(item, sources) : item;
   return `<article class="timeline-slot" data-anchor="${anchor}" data-slot="${label}" data-source-kind="${esc(kind)}">
-    <div class="slot-time">${join([item.time || time, label, item.city, kinds[kind]])}</div>
+    <span class="stop-number">${number}</span>
+    <div class="slot-time"><span>${icon(label === "交通" ? "train" : label === "住宿" ? "stay" : "pin")}
+      ${label === "活动" ? "景点与活动" : label}</span>${join([item.time || time, item.city, kinds[kind]])}</div>
     <strong>${esc(title)}</strong>
     <div class="slot-body">${join([item.mode, route, item.place, item.address])}</div>
     <div class="slot-body" data-slot-description>${esc(description)}</div>
-    ${item.estimated_cost == null ? "" : "预计 " + money(item.estimated_cost, currency)}
+    <div class="slot-cost">费用 · ${item.estimated_cost == null ? "待估算" : "预计 " + money(item.estimated_cost, currency)}</div>
     ${references(ids, sources)}</article>`;
 }
 
@@ -189,14 +203,20 @@ function dayCard(day, sources, currency) {
     return time ? Number(time[1]) * 60 + Number(time[2]) : Infinity;
   };
   stops.sort((a, b) => minute(a) - minute(b));
+  if (day.accommodation) stops.push({ item: day.accommodation, label: "住宿", id: "stay" });
+  const route = stops.map(({ item, label }, index) => {
+    const name = label === "交通" ? [item.origin, item.destination].filter(Boolean).join(" → ") :
+      item.place || item.address || item.title;
+    return name ? `<li><b>${index + 1}</b>${esc(name)}</li>` : "";
+  }).join("");
   return `<section class="day-card" id="day-${index}" data-day="${index}" data-anchor="day-${index}" tabindex="-1">
     <header class="day-card-head"><span class="day-badge">第 ${index} 天</span>
       <h3 class="day-title">${join([day.city, day.date || "日期待定"])}</h3></header>
+    ${route ? `<ol class="route-strip" aria-label="当日路线概览">${route}</ol>` : "<p>暂无路线信息</p>"}
     ${references(day.evidence_ids || [], sources)}
     <div class="timeline-track">
-      ${stops.map(({ item, label, id }) =>
-        slot(item, label, sources, currency, `day${index}-${id}`)).join("")}
-      ${day.accommodation ? slot(day.accommodation, "住宿", sources, currency, `day${index}-stay`) : ""}
+      ${stops.map(({ item, label, id }, indexInDay) =>
+        slot(item, label, sources, currency, `day${index}-${id}`, indexInDay + 1)).join("")}
     </div></section>`;
 }
 
@@ -208,8 +228,8 @@ export function board(thread) {
   </div>`;
   const { itinerary, sources, trip_request: trip = {} } = result;
   const actions = `<div class="cover-actions">
-    <button type="button" data-board-action="copy">复制方案</button>
-    <button type="button" data-board-action="export">导出 Markdown</button></div>`;
+    <button type="button" data-board-action="copy">${icon("copy")}复制方案</button>
+    <button type="button" data-board-action="export">${icon("download")}导出 Markdown</button></div>`;
   const status = sources?.items?.length ? `<div data-aggregate>${aggregate(sources)}</div>` : "";
   if (!itinerary) return `<div class="board-body" data-anchor="answer">${status}
     <div class="slot-body">${esc(result.final_answer).replace(/\n/g, "<br>")}</div>${actions}</div>`;
@@ -227,6 +247,7 @@ export function board(thread) {
         ${budget?.limit ? `<span>预算 <strong>${money(budget.limit, budget.currency)}</strong></span>` : ""}
         <span>预计总额 <strong>${money(budget?.estimated_total, budget?.currency)}</strong></span>
       </div>
+      ${actions}
     </header>${status}
     <div class="board-tabs-bar" role="listbox" aria-label="跳转至指定日期">
       ${itinerary.days.map(day => {
@@ -239,5 +260,5 @@ export function board(thread) {
       }).join("")}
     </div>
     <div class="timeline-days">${itinerary.days.map(day => dayCard(day, sources, itinerary.budget?.currency)).join("")}</div>
-    ${actions}</div>`;
+    </div>`;
 }

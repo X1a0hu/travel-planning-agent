@@ -1,10 +1,10 @@
 import { WorkbenchThread } from "./session.js?v=75a0f7ca78";
 import { subscribe } from "./stream.js";
-import { board, details, reference, sourceCard, aggregate, conflicts, transportText } from "./itinerary.js?v=35d5823c27";
+import { board, details, reference, sourceCard, aggregate, conflicts, transportText } from "./itinerary.js?v=fde06ad7f8";
 import { escapeHtml } from "./escape.js";
-import { icon } from "./icons.js";
-import { connectServices } from "./services.js";
-import { setupPlanner, REFINE_PROMPTS } from "./planner.js?v=6e5c3cb42c";
+import { icon } from "./icons.js?v=4d743eb4c0";
+import { connectServices } from "./services.js?v=b5e9c07c80";
+import { setupPlanner, REFINE_PROMPTS } from "./planner.js?v=35373212dd";
 
 const els = Object.fromEntries([...document.querySelectorAll("[id]")].map(node => [node.id, node]));
 const state = { maxSteps: 10, threads: [] };
@@ -100,7 +100,8 @@ function sync() {
   const blocked = busy || !!run?.interrupted;
   const error = active.notice || (run?.code && `${run.status}（${run.code}）`);
   els.studioView.dataset.errorCode = run?.code || "";
-  const status = resetting ? "正在重置…" : error ? "" : run?.status || "";
+  const status = resetting ? "正在重置…" : error ? "" : busy && run.log.length ?
+    `进度 ${run.log.length} · ${run.status}` : run?.status || "";
   els.studioView.dataset.state = active.state;
   els.studioView.dataset.runState = busy ? "loading" : run?.interrupted ? "interrupted" :
     run?.code ? "error" : run?.terminal ? "done" : "idle";
@@ -132,6 +133,7 @@ function sync() {
       run?.interrupted ? "等待恢复连接" : "每日行程";
     empty.querySelector("p").textContent = busy ? active.title :
       run?.interrupted ? "已保留进度，恢复后将继续接收本次规划。" :
+      active.state === "unconfigured" ? "请打开设置，配置模型并重载服务后再试。" :
       error ? "可在 AI 对话中修改需求后重试。" : "在 AI 对话中输入旅行需求，开始规划。";
   }
   const log = run?.log.map(e => [
@@ -149,6 +151,8 @@ function wantsDetails() {
 
 function access() {
   const visible = wantsDetails() && (wide.matches || modal === els.detailPane);
+  els.tabStudioBtn.setAttribute("aria-current", inStudio ? "page" : "false");
+  els.newTripBtn.setAttribute("aria-current", inStudio ? "false" : "page");
   els.studioView.dataset.detailsOpen = String(visible);
   hide(els.detailPane, !visible);
   document.querySelector(".topbar").inert = !!modal;
@@ -246,8 +250,12 @@ function renderThreads() {
     button.classList.toggle("is-active", t === active);
     button.setAttribute("aria-current", String(t === active));
     button.dataset.selectThread = t.id;
-    button.textContent = t.title + (t.busy ? " · 进行中" : t.run?.interrupted ? " · 已中断" : "");
-    button.insertAdjacentHTML("afterbegin", icon("map"));
+    const destination = [t.result?.trip_request?.destinations].flat().filter(Boolean).join(" → ");
+    const status = t.resetting ? " · 重置中" : t.busy ? " · 进行中" : t.run?.interrupted ? " · 已中断" : "";
+    const caption = escapeHtml(t.title) + status;
+    const content = destination ? `<strong>${escapeHtml(destination)}</strong><small>${caption}</small>` :
+      `<strong>${caption}</strong>`;
+    button.innerHTML = `${icon("pin")}<span>${content}</span>`;
     button.onclick = () => showStudio(t);
     els.threadList.append(button);
     if (t.id === focusedId) button.focus({ preventScroll: true });
@@ -270,6 +278,9 @@ function appendMessages() {
       node.className = "msg-ai-card";
       const plan = message.result.itinerary;
       if (plan) {
+        const resultLabel = document.createElement("strong");
+        resultLabel.textContent = index > 1 ? "行程已更新" : "行程已生成";
+        node.append(resultLabel);
         const summary = document.createElement("summary");
         summary.textContent = plan.day_count + " 天行程 · 查看规划原文";
         const detail = document.createElement("details");
@@ -310,10 +321,12 @@ function refreshResult() {
   const source = detailTrigger?.dataset.source;
   const occurrence = source ? sourceButtons(source).indexOf(detailTrigger) : -1;
   const focused = document.activeElement;
+  const replacingBoardFocus = els.boardContent.contains(focused);
   const replacingFocus = els.detailContent.contains(focused);
   const evidenceId = focused.closest("[data-evidence-id]")?.dataset.evidenceId;
   renderResult({ source, occurrence });
   els.boardScroll.scrollTop = els.detailScroll.scrollTop = 0;
+  if (replacingBoardFocus && !els.boardPane.inert) els.boardScroll.focus({ preventScroll: true });
   if (replacingFocus && !els.detailPane.inert) {
     const card = evidenceId && evidenceCard(evidenceId);
     card?.scrollIntoView({ block: "nearest" });
@@ -377,8 +390,6 @@ function showStudio(thread) {
   inStudio = true;
   hide(els.landingView, true);
   hide(els.studioView, false);
-  hide(els.newTripBtn, false);
-  hide(els.tabStudioBtn, true);
   window.scrollTo(0, 0);
   els.studioView.dataset.threadId = thread.id;
   els.chatMessages.replaceChildren();
@@ -398,12 +409,10 @@ function home(clear = false) {
   inStudio = false;
   hide(els.landingView, false);
   hide(els.studioView, true);
-  hide(els.newTripBtn, true);
-  hide(els.tabStudioBtn, !active);
   access();
   if (clear) planner.reset();
   window.scrollTo(0, 0);
-  els.freeformInput.focus();
+  els.fieldDest.focus({ preventScroll: true });
 }
 
 function listen(thread, run) {
@@ -628,6 +637,7 @@ els.landingPlannerForm.onsubmit = event => {
   event.preventDefault();
   if (composing || inStudio) return;
   const query = planner.query();
+  if (query === null) return;
   if (query) send(query, true);
   else {
     els.inputHint.textContent = "请填写旅行条件或描述你的计划。";
@@ -645,7 +655,15 @@ els.followupInput.oninput = () => {
 };
 els.brandHomeBtn.onclick = () => home();
 els.newTripBtn.onclick = els.drawerNewTripBtn.onclick = () => home(true);
-els.tabStudioBtn.onclick = () => showStudio(active);
+els.tabStudioBtn.onclick = () => {
+  if (!active) {
+    showToast("暂无行程，请先填写旅行需求。");
+    els.fieldDest.focus();
+  } else if (inStudio) {
+    if (mobile.matches) switchPane("board");
+    els.boardScroll.focus({ preventScroll: true });
+  } else showStudio(active);
+};
 els.talkBtn.onclick = () => switchPane("chat");
 els.readBtn.onclick = () => {
   switchPane("board");
